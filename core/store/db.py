@@ -7,6 +7,7 @@ All data is partitioned by ``company_id`` — never mix two registrations (§1.1
 
 from __future__ import annotations
 
+import os
 import sqlite3
 from pathlib import Path
 from typing import Optional
@@ -119,6 +120,21 @@ def connect(path: str | Path) -> sqlite3.Connection:
 
 
 def default_db_path() -> Path:
-    p = Path(__file__).resolve().parent.parent.parent / "data" / "jainco.db"
+    """Where the persistent store lives.
+
+    - ``JAINCO_DB`` env var wins (explicit override).
+    - On Windows (incl. a packaged app that may sit under Program Files) use a
+      user-writable folder: %LOCALAPPDATA%\\JaincoTally.
+    - In a source checkout, keep the repo-local ``data/`` dir for convenience.
+    """
+    override = os.environ.get("JAINCO_DB")
+    if override:
+        p = Path(override)
+    elif os.name == "nt":
+        base = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "JaincoTally"
+        p = base / "jainco.db"
+    else:
+        repo_data = Path(__file__).resolve().parent.parent.parent / "data"
+        p = (repo_data if repo_data.exists() else Path.home() / ".jainco-tally") / "jainco.db"
     p.parent.mkdir(parents=True, exist_ok=True)
     return p

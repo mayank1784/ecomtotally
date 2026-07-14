@@ -1,0 +1,15 @@
+# Streamlit settings for the packaged desktop app.
+[server]
+headless = true
+port = 8501
+fileWatcherType = "none"      # no dev auto-reload; fewer reruns, more stable
+runOnSave = false
+
+[browser]
+gatherUsageStats = false
+
+[theme]
+base = "light"
+
+[client]
+toolbarMode = "minimal"
