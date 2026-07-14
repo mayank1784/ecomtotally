@@ -1,0 +1,124 @@
+"""SQLite store (§9). One portable file holds everything that must survive
+between months: the item master, its effective-dated rate history, the
+exported-voucher ledger (idempotency), and the masters-in-Tally flags.
+
+All data is partitioned by ``company_id`` — never mix two registrations (§1.1).
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from pathlib import Path
+from typing import Optional
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS company (
+    company_id TEXT PRIMARY KEY,
+    tally_name TEXT NOT NULL,
+    gstin      TEXT NOT NULL,
+    config     TEXT NOT NULL,       -- full Company config as JSON
+    added      TEXT,
+    last_used  TEXT
+);
+
+CREATE TABLE IF NOT EXISTS item_master (
+    company_id       TEXT NOT NULL,
+    item_key         TEXT NOT NULL,
+    tally_stock_name TEXT NOT NULL,
+    channel          TEXT NOT NULL,
+    description      TEXT,
+    first_seen       TEXT,
+    last_seen        TEXT,
+    export_status    TEXT NOT NULL DEFAULT 'pending',   -- 'pending' | 'in_tally'
+    PRIMARY KEY (company_id, item_key)
+);
+
+-- One validity window per (item, date). Windows must not overlap.
+CREATE TABLE IF NOT EXISTS item_attribute (
+    company_id     TEXT NOT NULL,
+    item_key       TEXT NOT NULL,
+    hsn            TEXT NOT NULL,
+    gst_rate       TEXT NOT NULL,          -- Decimal as string
+    effective_from TEXT NOT NULL,          -- YYYY-MM-DD
+    effective_to   TEXT,                   -- NULL = still current
+    source         TEXT NOT NULL DEFAULT 'report',  -- manual|report|gst-notification
+    FOREIGN KEY (company_id, item_key) REFERENCES item_master(company_id, item_key)
+);
+CREATE INDEX IF NOT EXISTS idx_attr ON item_attribute(company_id, item_key, effective_from);
+
+-- Idempotency: a voucher number is unique per company (two GSTINs may reuse nums).
+CREATE TABLE IF NOT EXISTS exported_voucher (
+    company_id  TEXT NOT NULL,
+    vch_number  TEXT NOT NULL,
+    vch_type    TEXT,
+    period      TEXT,                       -- e.g. '2026-06'
+    exported_at TEXT,
+    PRIMARY KEY (company_id, vch_number)
+);
+
+-- Non-stock masters (ledgers/units) already pushed to Tally, per company.
+CREATE TABLE IF NOT EXISTS master_flag (
+    company_id  TEXT NOT NULL,
+    master_type TEXT NOT NULL,              -- 'ledger' | 'unit'
+    name        TEXT NOT NULL,
+    in_tally    INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (company_id, master_type, name)
+);
+
+-- Stable order-number -> Tally invoice-number map, per company. Meesho base
+-- order numbers are 18-20 chars (Tally caps at 16), so they get a short
+-- sequential invoice number here (assigned once, reused every month for
+-- idempotency); returns back-map to their original sale's number via order_no.
+CREATE TABLE IF NOT EXISTS voucher_number_map (
+    company_id TEXT NOT NULL,
+    channel    TEXT NOT NULL,
+    direction  TEXT NOT NULL,     -- sale | return | dnote | cnote
+    order_no   TEXT NOT NULL,     -- base order number (shared by a sale & its return)
+    invoice_no TEXT NOT NULL,     -- the value emitted as VOUCHERNUMBER (<=16 chars)
+    PRIMARY KEY (company_id, channel, direction, order_no)
+);
+CREATE INDEX IF NOT EXISTS idx_vnm_inv ON voucher_number_map(company_id, channel, direction, invoice_no);
+
+-- Remembered HSN conversions (e.g. a 4-digit code -> its 6-digit form).
+-- Applied to incoming lines before validation, per company.
+CREATE TABLE IF NOT EXISTS hsn_remap (
+    company_id TEXT NOT NULL,
+    from_hsn   TEXT NOT NULL,
+    to_hsn     TEXT NOT NULL,
+    PRIMARY KEY (company_id, from_hsn)
+);
+
+-- Confirmed canonical rate per HSN (one rate per HSN, effective-dated via
+-- item_attribute; this is the quick lookup / conflict anchor).
+CREATE TABLE IF NOT EXISTS hsn_rate (
+    company_id TEXT NOT NULL,
+    hsn        TEXT NOT NULL,
+    gst_rate   TEXT NOT NULL,
+    PRIMARY KEY (company_id, hsn)
+);
+
+-- Audit log of item-master changes (who/when/why a rate changed).
+CREATE TABLE IF NOT EXISTS audit_log (
+    ts         TEXT,
+    company_id TEXT,
+    item_key   TEXT,
+    action     TEXT,
+    detail     TEXT
+);
+"""
+
+
+def connect(path: str | Path) -> sqlite3.Connection:
+    # check_same_thread=False: single-user app, but Streamlit reruns across
+    # worker threads and shares one cached connection.
+    conn = sqlite3.connect(str(path), check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.executescript(SCHEMA)
+    return conn
+
+
+def default_db_path() -> Path:
+    p = Path(__file__).resolve().parent.parent.parent / "data" / "jainco.db"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    return p

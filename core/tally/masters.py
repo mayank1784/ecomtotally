@@ -1,0 +1,151 @@
+"""Master emission (§1.4, §5.2) — ledgers, unit, and effective-dated stock items.
+
+Stock items are deduped by tally_stock_name (Amazon & Flipkart may produce the
+same name; the reference keeps one STOCKITEM per name). Each validity window
+from the item master becomes one GSTDETAILS.LIST + HSNDETAILS.LIST with its own
+APPLICABLEFROM, so Tally applies the correct rate by transaction date.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from decimal import Decimal
+from datetime import date
+from typing import Iterable, Optional
+
+from core.config import Company
+from core.tally.xml_writer import esc, amt, NA, ANY, APPLICABLE
+from core.transform.voucher_builder import Voucher
+
+BASE_APPLICABLE = "20230401"   # default window start when master has no history
+
+
+@dataclass(frozen=True)
+class Window:
+    hsn: str
+    rate: Decimal
+    applicable_from: str        # YYYYMMDD
+
+
+# ---- ledgers ----------------------------------------------------------------
+
+def ledger_xml(name: str, parent: str, gst_applicable: bool = False, affects_stock: bool = False) -> str:
+    lines = [f'    <LEDGER NAME="{esc(name)}" RESERVEDNAME="">',
+             f"     <PARENT>{esc(parent)}</PARENT>"]
+    if gst_applicable:
+        lines.append(f"     <GSTAPPLICABLE>{APPLICABLE}</GSTAPPLICABLE>")
+        lines.append("     <GSTTYPEOFSUPPLY>Goods</GSTTYPEOFSUPPLY>")
+    if affects_stock:
+        lines.append("     <AFFECTSSTOCK>Yes</AFFECTSSTOCK>")
+    lines.append("     <LANGUAGENAME.LIST><NAME.LIST TYPE=\"String\">"
+                 f"<NAME>{esc(name)}</NAME></NAME.LIST><LANGUAGEID> 1033</LANGUAGEID></LANGUAGENAME.LIST>")
+    lines.append("    </LEDGER>")
+    return "\n".join(lines)
+
+
+def unit_xml(company: Company) -> str:
+    return f"""    <UNIT NAME="{esc(company.unit_name)}" RESERVEDNAME="">
+     <NAME>{esc(company.unit_name)}</NAME>
+     <GSTREPUOM>{esc(company.unit_uqc)}</GSTREPUOM>
+     <ISSIMPLEUNIT>Yes</ISSIMPLEUNIT>
+     <REPORTINGUQCDETAILS.LIST>
+      <APPLICABLEFROM>{BASE_APPLICABLE}</APPLICABLEFROM>
+      <REPORTINGUQCNAME>{esc(company.unit_uqc)}</REPORTINGUQCNAME>
+     </REPORTINGUQCDETAILS.LIST>
+    </UNIT>"""
+
+
+# ---- stock item -------------------------------------------------------------
+
+def _gstdetails(w: Window) -> str:
+    half = amt(w.rate / 2)
+    full = amt(w.rate)
+    return f"""     <GSTDETAILS.LIST>
+      <APPLICABLEFROM>{w.applicable_from}</APPLICABLEFROM>
+      <TAXABILITY>Taxable</TAXABILITY>
+      <SRCOFGSTDETAILS>Specify Details Here</SRCOFGSTDETAILS>
+      <STATEWISEDETAILS.LIST>
+       <STATENAME>{ANY}</STATENAME>
+       <RATEDETAILS.LIST><GSTRATEDUTYHEAD>CGST</GSTRATEDUTYHEAD><GSTRATEVALUATIONTYPE>Based on Value</GSTRATEVALUATIONTYPE><GSTRATE> {half}</GSTRATE></RATEDETAILS.LIST>
+       <RATEDETAILS.LIST><GSTRATEDUTYHEAD>SGST/UTGST</GSTRATEDUTYHEAD><GSTRATEVALUATIONTYPE>Based on Value</GSTRATEVALUATIONTYPE><GSTRATE> {half}</GSTRATE></RATEDETAILS.LIST>
+       <RATEDETAILS.LIST><GSTRATEDUTYHEAD>IGST</GSTRATEDUTYHEAD><GSTRATEVALUATIONTYPE>Based on Value</GSTRATEVALUATIONTYPE><GSTRATE> {full}</GSTRATE></RATEDETAILS.LIST>
+       <RATEDETAILS.LIST><GSTRATEDUTYHEAD>Cess</GSTRATEDUTYHEAD><GSTRATEVALUATIONTYPE>{NA}</GSTRATEVALUATIONTYPE></RATEDETAILS.LIST>
+      </STATEWISEDETAILS.LIST>
+     </GSTDETAILS.LIST>"""
+
+
+def _hsndetails(w: Window) -> str:
+    return f"""     <HSNDETAILS.LIST>
+      <APPLICABLEFROM>{w.applicable_from}</APPLICABLEFROM>
+      <HSNCODE>{esc(w.hsn)}</HSNCODE>
+      <SRCOFHSNDETAILS>Specify Details Here</SRCOFHSNDETAILS>
+     </HSNDETAILS.LIST>"""
+
+
+def stockitem_xml(name: str, windows: list[Window], company: Company) -> str:
+    gst = "\n".join(_gstdetails(w) for w in windows)
+    hsn = "\n".join(_hsndetails(w) for w in windows)
+    return f"""    <STOCKITEM NAME="{esc(name)}" RESERVEDNAME="">
+     <PARENT/>
+     <GSTAPPLICABLE>{APPLICABLE}</GSTAPPLICABLE>
+     <GSTTYPEOFSUPPLY>Goods</GSTTYPEOFSUPPLY>
+     <BASEUNITS>{esc(company.unit_name)}</BASEUNITS>
+     <COSTINGMETHOD>Avg. Cost</COSTINGMETHOD>
+     <VALUATIONMETHOD>Avg. Price</VALUATIONMETHOD>
+{gst}
+{hsn}
+     <LANGUAGENAME.LIST><NAME.LIST TYPE="String"><NAME>{esc(name)}</NAME></NAME.LIST><LANGUAGEID> 1033</LANGUAGEID></LANGUAGENAME.LIST>
+    </STOCKITEM>"""
+
+
+# ---- collection from a voucher batch ---------------------------------------
+
+def collect_masters(
+    vouchers: Iterable[Voucher],
+    company: Company,
+    windows_by_name: Optional[dict[str, list[Window]]] = None,
+) -> str:
+    """Build the masters block for the batch.
+
+    ``windows_by_name`` supplies effective-dated windows from the item master;
+    when absent, a single window per stock name is synthesised from the vouchers
+    (HSN+rate of first occurrence, effective from BASE_APPLICABLE).
+    """
+    vouchers = list(vouchers)
+    ledgers: dict[str, str] = {}       # name -> xml (dedup)
+    stock_names: dict[str, Window] = {}   # first-seen window per name
+    cashback_ledgers: set[str] = set()
+    uses_flipkart = False
+
+    def add_ledger(name, parent, **kw):
+        if name not in ledgers:
+            ledgers[name] = ledger_xml(name, parent, **kw)
+
+    for v in vouchers:
+        add_ledger(v.party_ledger, "Sundry Debtors")
+        if v.channel == "flipkart":
+            uses_flipkart = True
+        for ln in v.inventory_lines:
+            add_ledger(ln.sales_ledger, "Sales Accounts", gst_applicable=True, affects_stock=True)
+            if ln.stock_name not in stock_names:
+                stock_names[ln.stock_name] = Window(ln.hsn, ln.rate, BASE_APPLICABLE)
+        for cl in v.cashback_lines:
+            cashback_ledgers.add(cl.ledger)
+
+    # tax ledgers
+    add_ledger(company.tax_ledgers.cgst, "Duties & Taxes")
+    add_ledger(company.tax_ledgers.sgst, "Duties & Taxes")
+    add_ledger(company.tax_ledgers.igst, "Duties & Taxes")
+    for cb in sorted(cashback_ledgers):
+        add_ledger(cb, "Indirect Expenses", gst_applicable=True)
+    if uses_flipkart:
+        add_ledger(company.roundoff_ledger, "Indirect Expenses")
+
+    parts: list[str] = ["   <TALLYMESSAGE xmlns:UDF=\"TallyUDF\">"]
+    parts.extend(ledgers.values())
+    parts.append(unit_xml(company))
+    for name in sorted(stock_names):
+        wins = (windows_by_name or {}).get(name) or [stock_names[name]]
+        parts.append(stockitem_xml(name, wins, company))
+    parts.append("   </TALLYMESSAGE>")
+    return "\n".join(parts)

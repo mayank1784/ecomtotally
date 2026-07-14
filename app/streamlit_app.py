@@ -1,0 +1,452 @@
+"""Jainco Tally XML Generator — local dashboard (§10).
+
+Mirrors the reference tool's 5-tab flow:
+  Tally Company -> Import Data -> Manage Data -> Customize Master -> Reconciliation
+  -> Generate XML  (+ History).
+
+Thin UI over `core/`. Run:  .venv/bin/streamlit run app/streamlit_app.py
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+from datetime import date
+from decimal import Decimal
+
+import pandas as pd
+import streamlit as st
+
+# Force pandas' numpy-backed string storage. Streamlit's st.dataframe builds a
+# DataFrame from our list-of-dicts, and the pyarrow string backend
+# (ArrowStringArray) segfaults on rerun on this platform — a hard crash that
+# manifested as "the app stops" when any widget (e.g. Period) triggered a rerun.
+pd.set_option("mode.string_storage", "python")
+try:
+    pd.set_option("future.infer_string", False)
+except Exception:  # option not present on all pandas versions
+    pass
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from core.store.db import connect, default_db_path
+from core.store.companies import (
+    seed_defaults, list_companies, get_company, save_company, delete_company, touch_company,
+)
+from core.config import Company
+from core.detect import detect_file
+from core.pipeline import process
+from core.master.item_master import ItemMaster
+from core.validate.hsn import save_remap, save_hsn_rate, load_remaps
+from core.transform.voucher_builder import build_vouchers
+from core.tally.xml_writer import write_envelope
+from core.tally.masters import collect_masters
+from core.store.exported import record_exported, export_log, exported_periods, delete_month
+
+st.set_page_config(page_title="Jainco Tally XML", page_icon="📒", layout="wide")
+
+PLATFORMS = [
+    ("amazon_b2c", "Amazon MTR B2C", "csv"),
+    ("meesho_sales", "Meesho TCS — Sales", "xlsx"),
+    ("meesho_returns", "Meesho TCS — Returns", "xlsx"),
+    ("flipkart", "Flipkart (Sales + Cash Back)", "xlsx"),
+]
+PERIOD_DEFAULT = "2026-06"
+
+
+def get_conn():
+    # A fresh connection per script run — NOT @st.cache_resource. Streamlit reruns
+    # across worker threads, and sharing one sqlite3 connection across threads
+    # (even with check_same_thread=False) segfaults the interpreter. SQLite is a
+    # local file, so opening per run is cheap and thread-safe.
+    conn = connect(default_db_path())
+    seed_defaults(conn)
+    return conn
+
+
+def show_table(rows, **_kw):
+    """Render tabular data WITHOUT pyarrow.
+
+    st.dataframe/st.table serialize through pyarrow, which segfaults on rerun in
+    this pandas 3 / pyarrow 25 / numpy 2.5 environment. pandas' to_html is pure
+    Python, so it sidesteps the crash entirely. Extra kwargs (hide_index,
+    use_container_width, height) are accepted and ignored.
+    """
+    rows = list(rows)
+    if not rows:
+        st.caption("—")
+        return
+    df = pd.DataFrame(rows)
+    html = df.to_html(index=False, escape=True, border=0)
+    st.markdown(
+        f'<div style="overflow-x:auto;max-height:420px;overflow-y:auto">{html}</div>',
+        unsafe_allow_html=True,
+    )
+
+
+def money(x) -> str:
+    return f"₹{Decimal(x):,.2f}"
+
+
+def ss():
+    s = st.session_state
+    s.setdefault("active_company", None)
+    s.setdefault("uploads", {})          # report_type -> {path, name, gstins, detected}
+    s.setdefault("result", None)
+    s.setdefault("period", PERIOD_DEFAULT)
+    return s
+
+
+conn = get_conn()
+state = ss()
+companies = list_companies(conn)
+
+# ---- sidebar: active company + run --------------------------------------------
+with st.sidebar:
+    st.title("📒 Jainco → Tally")
+    if companies:
+        names = {c.company_id: f"{c.tally_name} · {c.gstin or 'all GSTINs'}" for c in companies}
+        ids = list(names)
+        idx = ids.index(state["active_company"]) if state["active_company"] in ids else 0
+        state["active_company"] = st.selectbox("Active company", ids, index=idx,
+                                               format_func=lambda i: names[i], key="active_company_sel")
+        touch_company(conn, state["active_company"])
+    else:
+        st.warning("Add a company in the **Tally Company** tab.")
+    # Canonical widget pattern: session_state seeded once (in ss()), widget owns
+    # the value via its key — no manual reassignment, no value/session conflict.
+    st.text_input("Period (YYYY-MM)", key="period")
+    st.divider()
+    st.caption(f"DB: `{default_db_path()}`")
+
+
+active: Company | None = get_company(conn, state["active_company"]) if state["active_company"] else None
+
+
+def run_process(seed=False):
+    if not active:
+        st.error("Select a company first.")
+        return
+    files = {rt: u["path"] for rt, u in state["uploads"].items()}
+    if not files:
+        st.warning("Upload at least one report in **Import Data**.")
+        return
+    try:
+        state["result"] = process(active, files, conn, seed_new_items=seed,
+                                   period=state["period"])
+    except Exception as e:  # noqa: BLE001 — surface, don't kill the session
+        state["result"] = None
+        st.error(f"Processing failed: {e}")
+
+
+tab_co, tab_import, tab_manage, tab_custom, tab_recon, tab_gen, tab_hist = st.tabs(
+    ["🏢 Tally Company", "📥 Import Data", "🛠 Manage Data",
+     "⚙️ Customize Master", "✅ Reconciliation", "📤 Generate XML", "🕘 History"]
+)
+
+# ============================ TALLY COMPANY ===================================
+with tab_co:
+    st.subheader("Companies — one per GSTIN")
+    for c in companies:
+        with st.container(border=True):
+            a, b = st.columns([5, 1])
+            a.markdown(f"**{c.tally_name}**  \nGSTIN `{c.gstin or '(blank = all)'}` · "
+                       f"home state **{c.home_state or '—'}** · stock name = `{c.stock_name_strategy}`")
+            if b.button("Delete", key=f"del_{c.company_id}"):
+                delete_company(conn, c.company_id)
+                st.rerun()
+
+    st.markdown("##### Add / update a company")
+    with st.form("add_company"):
+        col = st.columns(3)
+        cid = col[0].text_input("Company id (slug)", placeholder="jain_delhi")
+        tname = col[1].text_input("Tally company name", placeholder="Jain Enterprises")
+        gstin = col[2].text_input("GSTIN (blank = all)", placeholder="07AZYPK0127D1ZE")
+        if st.form_submit_button("Save company"):
+            if cid and tname:
+                save_company(conn, Company(company_id=cid.strip(), tally_name=tname.strip(),
+                                           gstin=gstin.strip()))
+                st.success(f"Saved {tname}")
+                st.rerun()
+            else:
+                st.error("Company id and Tally name are required.")
+
+# ============================ IMPORT DATA =====================================
+with tab_import:
+    st.subheader("Import per-platform reports")
+    if not active:
+        st.info("Select a company in the sidebar.")
+    else:
+        st.caption(f"Rows are filtered to **{active.gstin or 'all GSTINs'}** for "
+                   f"*{active.tally_name}*. File type is detected by columns, not name.")
+        for rt, label, kind in PLATFORMS:
+            with st.container(border=True):
+                c1, c2 = st.columns([3, 2])
+                up = c1.file_uploader(label, type=[kind], key=f"up_{rt}")
+                # Only save + detect when a NEW file arrives — file_uploader returns
+                # the same object on every rerun, so re-parsing here would re-read
+                # all reports on any unrelated widget change (e.g. editing Period),
+                # which is slow enough to drop the Streamlit connection.
+                if up is not None:
+                    prev = state["uploads"].get(rt)
+                    if not prev or prev.get("file_id") != up.file_id:
+                        tmp = os.path.join(tempfile.gettempdir(), f"jainco_{rt}_{up.name}")
+                        with open(tmp, "wb") as f:
+                            f.write(up.getbuffer())
+                        det = detect_file(tmp)
+                        state["uploads"][rt] = dict(path=tmp, name=up.name, file_id=up.file_id,
+                                                    gstins=det.gstins, detected=det.report_type)
+                        state["result"] = None   # inputs changed — force re-process
+                u = state["uploads"].get(rt)
+                if u:
+                    ok = (u["detected"] == rt)
+                    c2.metric("Status", "SUCCESS ✓" if ok else "TYPE MISMATCH ⚠")
+                    c2.caption(f"`{u['name']}` · detected **{u['detected']}**")
+                    gl = ", ".join(u["gstins"]) or "—"
+                    c2.caption(f"Seller GSTINs in file: {gl}")
+                    if active.gstin and active.gstin not in u["gstins"]:
+                        c2.warning("Selected GSTIN not present in this file.")
+                    if c2.button("Remove", key=f"rm_{rt}"):
+                        state["uploads"].pop(rt, None)
+                        st.rerun()
+        st.divider()
+        if st.button("▶ Process uploaded files", type="primary"):
+            run_process()
+
+# ============================ MANAGE DATA =====================================
+with tab_manage:
+    st.subheader("Manage Data — review & fix before generating")
+    r = state["result"]
+    if not r:
+        st.info("Process files in **Import Data** first.")
+    else:
+        # Manage Invoices grid
+        st.markdown("##### Manage Invoices")
+        show_table([{
+            "Type": row["Type"], "Invoice": row["Invoice"],
+            "Sales": float(row["Sales"]), "Return": float(row["Return"]),
+            "Debit Note": float(row["DebitNote"]), "Credit Note": float(row["CreditNote"]),
+        } for row in r.manage_invoices_table()], use_container_width=True, hide_index=True)
+
+        c1, c2, c3 = st.columns(3)
+        c1.metric("New items", len(r.divergences))
+        c2.metric("HSN issues", len(r.hsn_issues))
+        c3.metric("Already exported (dupes)", r.dup_exported)
+
+        # New items
+        if r.divergences:
+            st.markdown("##### New / changed items — confirm to remember")
+            show_table([{
+                "kind": d.kind, "item": d.stock_name, "HSN": d.report_hsn,
+                "rate": float(d.report_rate),
+                "was": f"{d.master_hsn or ''} @{d.master_rate or ''}",
+            } for d in r.divergences], use_container_width=True, hide_index=True)
+            if st.button("✔ Confirm all new items (remember for future months)"):
+                run_process(seed=True)
+                st.success("Items seeded into the master.")
+                st.rerun()
+
+        # HSN issues
+        if r.hsn_issues:
+            st.markdown("##### HSN validation")
+            for i, iss in enumerate(r.hsn_issues):
+                with st.container(border=True):
+                    cols = st.columns([3, 2, 2])
+                    cols[0].markdown(f"**{iss.hsn or '(blank)'}** · `{iss.kind}` — {iss.detail}")
+                    cols[0].caption(f"channel {iss.sample_channel} · rates {[float(x) for x in iss.rates]}")
+                    if iss.kind == "hsn_format":
+                        new = cols[1].text_input("6-digit HSN", key=f"hsn_{i}", max_chars=6)
+                        if cols[2].button("Convert & remember", key=f"cvt_{i}") and new:
+                            save_remap(conn, active.company_id, iss.hsn, new.strip())
+                            run_process()
+                            st.rerun()
+                    elif iss.kind == "multi_rate":
+                        pick = cols[1].selectbox("Canonical rate", [float(x) for x in iss.rates], key=f"rate_{i}")
+                        if cols[2].button("Set rate", key=f"setr_{i}"):
+                            save_hsn_rate(conn, active.company_id, iss.hsn, Decimal(str(pick)))
+                            st.info("Rate recorded. Restructure entries/items to this rate as needed.")
+
+        # Item master editors
+        with st.expander("Update Stock Name / HSN (item master)"):
+            im = ItemMaster(conn, active)
+            rows = conn.execute(
+                "SELECT im.item_key, im.tally_stock_name, ia.hsn, ia.gst_rate "
+                "FROM item_master im LEFT JOIN item_attribute ia "
+                "ON im.company_id=ia.company_id AND im.item_key=ia.item_key "
+                "WHERE im.company_id=? ORDER BY im.tally_stock_name", (active.company_id,),
+            ).fetchall()
+            show_table([dict(item_key=x["item_key"], name=x["tally_stock_name"],
+                               hsn=x["hsn"], rate=x["gst_rate"]) for x in rows],
+                         use_container_width=True, hide_index=True, height=240)
+
+        if r.blocked:
+            st.warning("⚠️ Unresolved item/HSN issues remain — resolve above, or override on the Generate tab.")
+        else:
+            st.success("✅ All items resolved — ready to generate.")
+
+# ============================ CUSTOMIZE MASTER ================================
+with tab_custom:
+    st.subheader("Customize Master — names, toggles & policies (per company)")
+    if not active:
+        st.info("Select a company.")
+    else:
+        with st.form("customize"):
+            st.markdown("**Party ledgers**")
+            p = st.columns(3)
+            amazon = p[0].text_input("Amazon", active.party.amazon)
+            meesho = p[1].text_input("Meesho", active.party.meesho)
+            flipkart = p[2].text_input("Flipkart", active.party.flipkart)
+            st.markdown("**Sales & tax ledgers**")
+            s = st.columns(3)
+            local = s[0].text_input("Sales GST Local", active.sales_ledgers.local)
+            inter = s[1].text_input("Sales GST Interstate", active.sales_ledgers.interstate)
+            roundoff = s[2].text_input("Roundoff ledger", active.roundoff_ledger)
+            t = st.columns(3)
+            cgst = t[0].text_input("CGST", active.tax_ledgers.cgst)
+            sgst = t[1].text_input("SGST", active.tax_ledgers.sgst)
+            igst = t[2].text_input("IGST", active.tax_ledgers.igst)
+            st.markdown("**Strategy & policies**")
+            q = st.columns(3)
+            strat = q[0].selectbox("Stock name strategy", ["sku", "hsn", "product"],
+                                   index=["sku", "hsn", "product"].index(active.stock_name_strategy))
+            vdate = q[1].selectbox("Voucher date", ["order_date", "report_month"],
+                                   index=0 if active.voucher_date_policy == "order_date" else 1)
+            rdate = q[2].selectbox("Return date", ["cancel_return_date", "order_date"],
+                                   index=0 if active.return_date_policy == "cancel_return_date" else 1)
+            if st.form_submit_button("Save configuration"):
+                import dataclasses as dc
+                nc = dc.replace(
+                    active,
+                    party=dc.replace(active.party, amazon=amazon, meesho=meesho, flipkart=flipkart),
+                    sales_ledgers=dc.replace(active.sales_ledgers, local=local, interstate=inter),
+                    tax_ledgers=dc.replace(active.tax_ledgers, cgst=cgst, sgst=sgst, igst=igst),
+                    roundoff_ledger=roundoff, stock_name_strategy=strat,
+                    voucher_date_policy=vdate, return_date_policy=rdate,
+                )
+                save_company(conn, nc)
+                st.success("Saved. Re-process to apply.")
+
+# ============================ RECONCILIATION ==================================
+with tab_recon:
+    st.subheader("Reconciliation — safe to generate when green")
+    r = state["result"]
+    if not r:
+        st.info("Process files first.")
+    else:
+        from collections import Counter
+        s = r.summary
+        c = st.columns(4)
+        c[0].metric("Vouchers", s["count"])
+        c[1].metric("New (not yet exported)", len(r.new_vouchers))
+        c[2].metric("Invariant issues", len(r.invariant_issues))
+        c[3].metric("Taxable total", money(s["taxable_total"]))
+        st.markdown("**Voucher types**")
+        show_table([{"type": k, "count": v} for k, v in s["by_type"].items()],
+                     hide_index=True, use_container_width=True)
+        checks = [
+            ("Duplicate voucher numbers (per type)",
+             sum(1 for i in r.invariant_issues if i.kind == "duplicate_number") == 0),
+            ("GST mode correctness (no local+IGST / interstate+CGST)",
+             not any(i.kind in ("local_with_igst", "interstate_with_cgst_sgst") for i in r.invariant_issues)),
+            ("Every voucher balances", not any(i.kind == "imbalance" for i in r.invariant_issues)),
+            ("Tax present where taxable", not any(i.kind == "taxable_no_tax" for i in r.invariant_issues)),
+            ("Item/HSN queue clear", not r.blocked),
+            ("Idempotent (no already-exported)", r.dup_exported == 0),
+        ]
+        for label, ok in checks:
+            st.markdown(f"{'✅' if ok else '❌'} {label}")
+
+        # Date-window check (§8): vouchers dated outside the filing month land in
+        # a different GST period. With report_month policy they're clamped in.
+        try:
+            yr, mo = (int(x) for x in state["period"].split("-"))
+            from datetime import date as _d
+            start = _d(yr, mo, 1)
+            end = _d(yr + (mo == 12), (mo % 12) + 1, 1)
+            outside = [v for v in r.vouchers if not (start <= v.date < end)]
+        except Exception:
+            outside = []
+        if outside:
+            st.warning(
+                f"🗓️ {len(outside)} voucher(s) fall **outside {state['period']}** "
+                f"(order/return dates from another month). They'd post to that "
+                f"month's GST return. Set **Voucher date = report_month** in "
+                f"Customize Master to pull them into {state['period']}, or confirm "
+                f"with your CA. (Policy now: `{active.voucher_date_policy}`.)"
+            )
+            with st.expander(f"{len(outside)} out-of-period voucher(s)"):
+                show_table([dict(number=v.vch_number, type=v.vch_type, date=str(v.date),
+                                 channel=v.channel) for v in outside[:500]])
+        else:
+            st.markdown(f"✅ All vouchers dated within {state['period']}")
+
+        if r.invariant_issues:
+            with st.expander(f"{len(r.invariant_issues)} invariant issue(s)"):
+                show_table([dict(number=i.vch_number, type=i.vch_type, kind=i.kind, detail=i.detail)
+                              for i in r.invariant_issues[:500]], hide_index=True, use_container_width=True)
+
+# ============================ GENERATE ========================================
+with tab_gen:
+    st.subheader("Generate combined Tally XML")
+    r = state["result"]
+    if not r or not active:
+        st.info("Process files first.")
+    else:
+        include_masters = st.checkbox("Include new masters (ledgers / units / stock items)", True)
+        only_new = st.checkbox("Only new vouchers (skip already-exported)", True)
+        override = st.checkbox("Override — generate despite unresolved item/HSN issues", not r.blocked)
+        vouchers = r.new_vouchers if only_new else r.vouchers
+        st.write(f"Will write **{len(vouchers)}** vouchers for **{active.tally_name}** "
+                 f"(`{active.gstin}`), period {state['period']}.")
+        can = (not r.blocked) or override
+        if not can:
+            st.error("Blocked by unresolved item/HSN issues (see Manage Data). Tick override to force.")
+        if st.button("📤 Generate XML", type="primary", disabled=not can or not vouchers):
+            masters = collect_masters(vouchers, active) if include_masters else ""
+            fname = f"{active.tally_name.replace(' ', '_')}_{active.gstin}_{state['period']}.xml"
+            out_path = os.path.join(tempfile.gettempdir(), fname)
+            with open(out_path, "w", encoding="utf-8") as f:
+                write_envelope(f, active, vouchers, masters)
+            record_exported(conn, active.company_id, vouchers, state["period"])
+            with open(out_path, "rb") as f:
+                st.download_button("⬇ Download " + fname, f, file_name=fname, mime="application/xml")
+            st.success(f"Generated {len(vouchers)} vouchers → recorded in export log.")
+
+# ============================ HISTORY =========================================
+with tab_hist:
+    st.subheader("Export history & audit")
+    if active:
+        log = export_log(conn, active.company_id)
+        if log:
+            show_table([dict(period=x["period"], type=x["vch_type"], count=x["n"], first_at=x["at"])
+                          for x in log], hide_index=True, use_container_width=True)
+        else:
+            st.caption("No exports recorded yet.")
+
+        # ---- Delete a month's data (to re-compute from scratch) ----
+        st.markdown("##### Delete a month's data (to re-compute)")
+        st.caption("Clears that month's export log + Meesho invoice numbers so a "
+                   "re-upload generates fresh. The item master and other months are kept.")
+        periods = exported_periods(conn, active.company_id)
+        if not periods:
+            st.caption("Nothing recorded to delete.")
+        for period, cnt in periods:
+            cc = st.columns([3, 2, 2])
+            cc[0].markdown(f"**{period}** — {cnt:,} vouchers recorded")
+            confirm = cc[1].checkbox("confirm", key=f"cf_{period}")
+            if cc[2].button("🗑 Delete month", key=f"delmon_{period}", disabled=not confirm):
+                res = delete_month(conn, active.company_id, period)
+                if state.get("period") == period:
+                    state["result"] = None
+                st.success(f"Deleted {period}: {res['exported_removed']:,} export "
+                           f"rows + {res['numbers_removed']:,} Meesho numbers. "
+                           f"Re-upload to recompute.")
+                st.rerun()
+        audit = conn.execute("SELECT ts, item_key, action, detail FROM audit_log "
+                             "WHERE company_id=? ORDER BY ts DESC LIMIT 200",
+                             (active.company_id,)).fetchall()
+        if audit:
+            with st.expander("Item-master change log"):
+                show_table([dict(ts=a["ts"], item=a["item_key"], action=a["action"], detail=a["detail"])
+                              for a in audit], hide_index=True, use_container_width=True)

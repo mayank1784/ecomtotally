@@ -1,0 +1,27 @@
+# --- Python ---
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# --- OS ---
+.DS_Store
+
+# --- local data (never commit marketplace reports, DB, or generated XML) ---
+data/
+out/
+*.db
+*.sqlite
+*.sqlite3
+
+# --- Large source reports / golden fixtures are kept outside the repo ---
+tests/fixtures/*.xlsx
+tests/fixtures/*.csv
+tests/fixtures/*.xml
+
+# --- Claude Code local settings (keep launch.json, ignore machine-local ones) ---
+.claude/settings.local.json
+.streamlit/secrets.toml
+
+# --- unrelated project living in the same parent folder (not part of this repo) ---
+files/

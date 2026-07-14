@@ -1,0 +1,26 @@
+[project]
+name = "jainco-tally"
+version = "0.1.0"
+description = "Local Tally Prime 7 import-XML generator for Jainco Decor marketplace reports (Amazon / Meesho / Flipkart), per GSTIN."
+requires-python = ">=3.12"
+dependencies = [
+    "pandas>=2.2",
+    "openpyxl>=3.1",
+    "lxml>=5.0",
+    "streamlit>=1.40",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+filterwarnings = [
+    "ignore:Workbook contains no default style:UserWarning",
+]
+
+[tool.setuptools.packages.find]
+include = ["core*", "app*"]
