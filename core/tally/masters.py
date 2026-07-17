@@ -43,6 +43,26 @@ def ledger_xml(name: str, parent: str, gst_applicable: bool = False, affects_sto
     return "\n".join(lines)
 
 
+def cashback_ledger_xml(name: str, rate: Decimal, hsn: str) -> str:
+    """A `Cashback @X%` ledger with its GST rate + HSN defined in the master, so
+    Tally can verify the tax (otherwise: "Tax amount does not match the value
+    calculated as per the set tax rate") and doesn't show HSN as Not Applicable."""
+    w = Window(hsn or "", rate, BASE_APPLICABLE)
+    parts = [
+        f'    <LEDGER NAME="{esc(name)}" RESERVEDNAME="">',
+        "     <PARENT>Indirect Expenses</PARENT>",
+        f"     <GSTAPPLICABLE>{APPLICABLE}</GSTAPPLICABLE>",
+        "     <GSTTYPEOFSUPPLY>Goods</GSTTYPEOFSUPPLY>",
+        _gstdetails(w),
+    ]
+    if hsn:
+        parts.append(_hsndetails(w))
+    parts.append('     <LANGUAGENAME.LIST><NAME.LIST TYPE="String">'
+                 f"<NAME>{esc(name)}</NAME></NAME.LIST><LANGUAGEID> 1033</LANGUAGEID></LANGUAGENAME.LIST>")
+    parts.append("    </LEDGER>")
+    return "\n".join(parts)
+
+
 def unit_xml(company: Company) -> str:
     return f"""    <UNIT NAME="{esc(company.unit_name)}" RESERVEDNAME="">
      <NAME>{esc(company.unit_name)}</NAME>
@@ -114,7 +134,7 @@ def collect_masters(
     vouchers = list(vouchers)
     ledgers: dict[str, str] = {}       # name -> xml (dedup)
     stock_names: dict[str, Window] = {}   # first-seen window per name
-    cashback_ledgers: set[str] = set()
+    cashback_ledgers: dict[str, tuple] = {}   # name -> (rate, hsn)
     uses_flipkart = False
 
     def add_ledger(name, parent, **kw):
@@ -130,14 +150,18 @@ def collect_masters(
             if ln.stock_name not in stock_names:
                 stock_names[ln.stock_name] = Window(ln.hsn, ln.rate, BASE_APPLICABLE)
         for cl in v.cashback_lines:
-            cashback_ledgers.add(cl.ledger)
+            # prefer an entry that carries a resolved HSN
+            if cl.ledger not in cashback_ledgers or (cl.hsn and not cashback_ledgers[cl.ledger][1]):
+                cashback_ledgers[cl.ledger] = (cl.rate, cl.hsn)
 
     # tax ledgers
     add_ledger(company.tax_ledgers.cgst, "Duties & Taxes")
     add_ledger(company.tax_ledgers.sgst, "Duties & Taxes")
     add_ledger(company.tax_ledgers.igst, "Duties & Taxes")
     for cb in sorted(cashback_ledgers):
-        add_ledger(cb, "Indirect Expenses", gst_applicable=True)
+        rate, hsn = cashback_ledgers[cb]
+        if cb not in ledgers:
+            ledgers[cb] = cashback_ledger_xml(cb, rate, hsn)
     if uses_flipkart:
         add_ledger(company.roundoff_ledger, "Indirect Expenses")
 
