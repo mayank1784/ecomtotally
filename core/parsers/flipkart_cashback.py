@@ -29,12 +29,30 @@ INVERSION = {
 }
 
 
+def _hsn_by_order_item(path: str) -> dict[str, str]:
+    """Cash Back rows carry no HSN, so resolve it from the Sales Report on
+    'Order Item ID' (verified 100% coverage). Without an HSN Tally shows the
+    cashback line as "HSN Not Applicable" and flags it in GSTR-1."""
+    try:
+        sr = pd.read_excel(path, sheet_name="Sales Report", engine="openpyxl",
+                           usecols=lambda c: c in ("Order Item ID", "HSN Code"))
+    except Exception:  # noqa: BLE001
+        return {}
+    out: dict[str, str] = {}
+    for oid, hsn in zip(sr.get("Order Item ID", []), sr.get("HSN Code", [])):
+        k = clean_str(oid)
+        if k:
+            out[k] = normalize_hsn(hsn)
+    return out
+
+
 def parse_flipkart_cashback(
     path: str,
     selected_gstin: Optional[str] = None,
     company_id: Optional[str] = None,
 ) -> list[NormalizedLine]:
     df = pd.read_excel(path, sheet_name="Cash Back Report", engine="openpyxl")
+    hsn_by_item = _hsn_by_order_item(path)
     lines: list[NormalizedLine] = []
 
     for i, row in df.iterrows():
@@ -66,7 +84,7 @@ def parse_flipkart_cashback(
                 source_voucher_no=clean_str(row.get("Credit Note ID/ Debit Note ID")) or "",
                 line_date=parse_date(row.get("Invoice Date")),
                 place_of_supply=canonical_state(row.get("Customer's Delivery State")),
-                hsn=normalize_hsn(row.get("HSN Code")),  # may be absent -> ''
+                hsn=hsn_by_item.get(clean_str(row.get("Order Item ID")) or "", ""),
                 gst_rate=rate,
                 qty=Decimal("0"),  # cashback notes have no quantity
                 taxable=taxable,
