@@ -58,7 +58,8 @@ def test_wellformed_and_counts(generated):
     }
     # 11 ledgers + 1 unit + HSN-keyed stock items (one per Platform_HSN_rate)
     assert len(tree.findall(".//UNIT")) == 1
-    assert len(tree.findall(".//LEDGER")) == 11
+    # 3 party + 2 sales + 3 tax + roundoff + per-(rate,HSN) cashback ledgers (3)
+    assert len(tree.findall(".//LEDGER")) == 12
     assert len(tree.findall(".//STOCKITEM")) >= 5
 
 

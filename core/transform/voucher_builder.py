@@ -270,7 +270,7 @@ def _build_cashback(grp, company, channel, vch_no, mode, home) -> Voucher:
         taxable = q2(ln.taxable)
         cgst, sgst, igst = q2(ln.reported_cgst or 0), q2(ln.reported_sgst or 0), q2(ln.reported_igst or 0)
         cb_lines.append(CashbackLine(
-            ledger=company.cashback_ledger(ln.gst_rate), hsn=ln.hsn, rate=ln.gst_rate,
+            ledger=company.cashback_ledger(ln.gst_rate, ln.hsn), hsn=ln.hsn, rate=ln.gst_rate,
             taxable=taxable, cgst=cgst, sgst=sgst, igst=igst,
         ))
     v = Voucher(

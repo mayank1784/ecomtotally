@@ -81,9 +81,15 @@ class Company:
             return ""
         return home_state_from_gstin(self.gstin)
 
-    def cashback_ledger(self, rate_pct) -> str:
+    def cashback_ledger(self, rate_pct, hsn: str = "") -> str:
+        # One ledger per (HSN, rate) so the master fully defines rate + HSN and
+        # the voucher can use "As per Masters/Company" (no transaction override,
+        # which Tally flags as "GST Rate/HSN Details overridden"). A single rate
+        # can span multiple HSNs (e.g. Flipkart 5% -> 570310 & 630419), so HSN
+        # must be part of the ledger identity.
         r = int(rate_pct) if float(rate_pct) == int(rate_pct) else rate_pct
-        return f"{self.cashback_ledger_prefix} @{r}%"
+        base = f"{self.cashback_ledger_prefix} @{r}%"
+        return f"{base} {hsn}" if hsn else base
 
 
 # ---- Default registry (seeded; editable via the Tally Company tab) -----------

@@ -14,13 +14,13 @@ from core.model import NormalizedLine
 from core.parsers.amazon_b2c import parse_amazon_b2c
 from core.parsers.meesho import parse_meesho_sales, parse_meesho_returns
 from core.parsers.flipkart_sales import parse_flipkart_sales
-from core.parsers.flipkart_cashback import parse_flipkart_cashback
+from core.parsers.flipkart_cashback import parse_flipkart_cashback, flipkart_item_hsn_map
 from core.master.item_master import ItemMaster, Divergence
 from core.validate.hsn import validate_hsn, load_remaps, apply_remaps, load_hsn_rates, HsnIssue
 from core.transform.voucher_builder import build_vouchers, Voucher
 from core.transform.numbering import number_vouchers
 from core.validate.reconcile import check_invariants, summarize, Issue
-from core.store.exported import already_exported
+from core.store.exported import already_exported, save_flipkart_hsns, load_flipkart_hsns
 
 
 # report_type -> parser callable(path, gstin, company_id)
@@ -33,9 +33,31 @@ def _parse(report_type: str, path: str, company: Company) -> list[NormalizedLine
         return parse_meesho_sales(path, g, cid)
     if report_type == "meesho_returns":
         return parse_meesho_returns(path, g, cid, company.return_date_policy)
-    if report_type == "flipkart":
-        return parse_flipkart_sales(path, g, cid) + parse_flipkart_cashback(path, g, cid)
     raise ValueError(f"Unknown report type {report_type!r}")
+
+
+def _parse_flipkart(path: str, company: Company, conn: sqlite3.Connection) -> list[NormalizedLine]:
+    """Flipkart sales + cashback. The Sales Report's Order Item ID -> HSN map is
+    persisted so a cashback note for an order sold in an EARLIER month still
+    resolves its HSN; a rate-based fallback covers anything never seen."""
+    g, cid = company.gstin or None, company.company_id
+    sales = parse_flipkart_sales(path, g, cid)
+    save_flipkart_hsns(conn, cid, flipkart_item_hsn_map(path))     # learn this file
+    persistent = load_flipkart_hsns(conn, cid)                     # incl. prior months
+    cashback = parse_flipkart_cashback(path, g, cid, hsn_map=persistent)
+
+    # rate-based fallback: for a cashback line whose order was never in any Sales
+    # Report, borrow the most common HSN seen for that rate so the note still has
+    # a valid HSN (an exact per-item HSN is impossible without the original sale).
+    from collections import Counter
+    by_rate: dict = {}
+    for ln in sales + cashback:
+        if ln.hsn:
+            by_rate.setdefault(ln.gst_rate, Counter())[ln.hsn] += 1
+    for ln in cashback:
+        if not ln.hsn and ln.gst_rate in by_rate:
+            ln.hsn = by_rate[ln.gst_rate].most_common(1)[0][0]
+    return sales + cashback
 
 
 @dataclass
@@ -48,6 +70,7 @@ class ProcessResult:
     invariant_issues: list[Issue]
     summary: dict
     dup_exported: int = 0
+    cashback_hsn_unresolved: int = 0   # cashback notes with no HSN (never-seen order)
 
     @property
     def blocked(self) -> bool:
@@ -84,7 +107,11 @@ def process(
     # 1. parse + filter to the company's GSTIN
     lines: list[NormalizedLine] = []
     for report_type, path in files.items():
-        lines.extend(_parse(report_type, path, company))
+        if report_type == "flipkart":
+            lines.extend(_parse_flipkart(path, company, conn))
+        else:
+            lines.extend(_parse(report_type, path, company))
+    cashback_hsn_unresolved = sum(1 for ln in lines if ln.is_cashback and not ln.hsn)
 
     # 2. apply remembered HSN conversions, then validate HSN + item divergence
     apply_remaps(lines, load_remaps(conn, company.company_id))
@@ -109,4 +136,5 @@ def process(
         lines=lines, vouchers=vouchers, new_vouchers=new_vouchers,
         divergences=divergences, hsn_issues=hsn_issues,
         invariant_issues=invariant_issues, summary=summary, dup_exported=dup,
+        cashback_hsn_unresolved=cashback_hsn_unresolved,
     )
