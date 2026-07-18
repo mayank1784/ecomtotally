@@ -1,0 +1,6 @@
+# Runtime dependencies for the Jainco Tally XML Generator (pinned to the tested set).
+# Install:  python -m pip install -r requirements.txt
+streamlit==1.59.1
+pandas==3.0.3
+openpyxl==3.1.5
+lxml==6.1.1

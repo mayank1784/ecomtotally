@@ -4,6 +4,11 @@ __pycache__/
 *.pyc
 .pytest_cache/
 
+# --- Windows packaging build artifacts (PyInstaller) ---
+dist/
+build/
+*.spec.bak
+
 # --- OS ---
 .DS_Store
 
