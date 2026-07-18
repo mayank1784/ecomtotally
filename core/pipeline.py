@@ -172,6 +172,11 @@ class AggregateResult:
     def recon_mismatches(self) -> list:
         return [r for r in self.recon if r.status != "ok"]
 
+    @property
+    def platform_summaries(self) -> list:
+        from core.validate.consolidated import platform_summaries
+        return platform_summaries(self.recon)
+
 
 def process_aggregated(
     company: Company,

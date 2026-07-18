@@ -37,6 +37,7 @@ from core.store.companies import (
 from core.config import Company
 from core.detect import detect_file
 from core.pipeline import process, process_aggregated
+from core.validate.consolidated import VALUE_TOL
 from core.master.item_master import ItemMaster
 from core.validate.hsn import save_remap, save_hsn_rate, load_remaps
 from core.transform.voucher_builder import build_vouchers
@@ -479,12 +480,23 @@ with tab_agg:
             # ---- reconciliation vs aggregate reports ----
             if state["aggregate_uploads"]:
                 st.markdown("##### Reconciliation vs aggregate reports")
+                # Per-platform month totals first — the "is the whole month close?" view.
+                sums = ar.platform_summaries
+                show_table([{
+                    "Platform": s.channel,
+                    "Status": "✅ ok" if s.status == "ok" else "⚠️ off",
+                    "Ours (month total)": float(s.ours_total),
+                    "Aggregate total": float(s.ref_total),
+                    "Δ total": float(s.total_diff),
+                    "Rows": s.n_rows, "Row mismatches": s.n_mismatch,
+                } for s in sums], hide_index=True, use_container_width=True)
+
                 mism = ar.recon_mismatches
                 if not mism:
                     st.success(f"✅ All {len(ar.recon)} (platform, state, rate) rows match "
-                               "within tolerance.")
+                               f"within Rs {float(VALUE_TOL):.0f}.")
                 else:
-                    st.error(f"⚠️ {len(mism)} (platform, state, rate) discrepancy(ies) "
+                    st.error(f"⚠️ {len(mism)} (platform, state, rate) row discrepancy(ies) "
                              "— shown first:")
                 show_table([{
                     "Platform": r.channel, "State": r.state, "Rate %": float(r.rate),

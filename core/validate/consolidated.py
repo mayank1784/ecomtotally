@@ -22,7 +22,14 @@ from core.geo import state_code
 from core.parsers.aggregate_reports import AggMap, parse_aggregate
 from core.transform.aggregate import AggRow
 
-VALUE_TOL = Decimal("2.00")     # rupee tolerance on taxable value per (state, rate)
+# Tight per-row tolerance: Amazon/Meesho reconcile to the paisa, so Re 1 keeps
+# them clean while surfacing every real per-(state, rate) drift.
+VALUE_TOL = Decimal("1.00")             # rupee tolerance per (state, rate) row
+# Per-platform month total: "not too much differ" — flag a platform only if its
+# whole-month net is off by more than 0.1% (with a small absolute floor), since
+# paired per-state diffs usually offset to ~0 at the platform level.
+PLATFORM_TOTAL_FLOOR = Decimal("20.00")
+PLATFORM_TOTAL_REL = Decimal("0.001")   # 0.1%
 
 
 @dataclass(slots=True)
@@ -48,6 +55,38 @@ class ReconRow:
         if ours_empty:
             return "missing_in_ours"       # aggregate file has it; we produced nothing
         return "ok" if abs(self.value_diff or 0) <= VALUE_TOL else "mismatch"
+
+
+@dataclass(slots=True)
+class PlatformSummary:
+    """Whole-month reconciliation total for one platform."""
+    channel: str
+    ours_total: Decimal
+    ref_total: Decimal
+    n_rows: int
+    n_mismatch: int
+
+    @property
+    def total_diff(self) -> Decimal:
+        return self.ours_total - self.ref_total
+
+    @property
+    def status(self) -> str:
+        tol = max(PLATFORM_TOTAL_FLOOR, abs(self.ref_total) * PLATFORM_TOTAL_REL)
+        return "ok" if abs(self.total_diff) <= tol else "off"
+
+
+def platform_summaries(recon: list["ReconRow"]) -> list[PlatformSummary]:
+    """Roll the per-row reconciliation up to one total per platform."""
+    agg: dict[str, list] = {}
+    for r in recon:
+        b = agg.setdefault(r.channel, [Decimal("0"), Decimal("0"), 0, 0])
+        b[0] += r.ours_value
+        b[1] += r.ref_value or Decimal("0")
+        b[2] += 1
+        if r.status != "ok":
+            b[3] += 1
+    return [PlatformSummary(ch, b[0], b[1], b[2], b[3]) for ch, b in sorted(agg.items())]
 
 
 def rollup_channel_state_rate(rows: list[AggRow]) -> dict[tuple[str, str, Decimal], Decimal]:

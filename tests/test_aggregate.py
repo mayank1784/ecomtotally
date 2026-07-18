@@ -158,6 +158,22 @@ def test_amazon_meesho_reconcile_clean_for_delhi():
     assert not bad, [(r.channel, r.state, float(r.rate), r.status, float(r.value_diff or 0)) for r in bad][:8]
 
 
+def test_platform_month_totals_close():
+    """Whole-month net per platform must be near-identical to the aggregate:
+    Amazon/Meesho ~0, Flipkart within 0.1% (paired per-state diffs offset)."""
+    from core.validate.consolidated import platform_summaries
+    c = resolve_company(GSTIN_DELHI)
+    _, rows = build_aggregated_vouchers(_all_lines(), c, period="2026-06")
+    recon = reconcile(rows, {"amazon": AMAZON_AGG, "meesho": MEESHO_AGG,
+                             "flipkart": FLIPKART_AGG}, c.gstin)
+    sums = {s.channel: s for s in platform_summaries(recon)}
+    assert sums["amazon"].status == "ok" and abs(sums["amazon"].total_diff) < Decimal("1")
+    assert sums["meesho"].status == "ok" and abs(sums["meesho"].total_diff) < Decimal("1")
+    # Flipkart month total within 0.1% though individual rows drift
+    assert sums["flipkart"].status == "ok"
+    assert abs(sums["flipkart"].total_diff) < abs(sums["flipkart"].ref_total) * Decimal("0.001")
+
+
 def test_self_reconcile_is_clean(tmp_path):
     """An aggregate file built from our own rollup reconciles with zero mismatch."""
     import csv
