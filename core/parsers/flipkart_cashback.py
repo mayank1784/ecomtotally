@@ -29,10 +29,10 @@ INVERSION = {
 }
 
 
-def _hsn_by_order_item(path: str) -> dict[str, str]:
-    """Cash Back rows carry no HSN, so resolve it from the Sales Report on
-    'Order Item ID' (verified 100% coverage). Without an HSN Tally shows the
-    cashback line as "HSN Not Applicable" and flags it in GSTR-1."""
+def flipkart_item_hsn_map(path: str) -> dict[str, str]:
+    """Order Item ID -> HSN from a Flipkart Sales Report. Cash Back rows carry no
+    HSN, so this is how we resolve it (without one Tally shows "HSN Not
+    Applicable" and flags the note in GSTR-1)."""
     try:
         sr = pd.read_excel(path, sheet_name="Sales Report", engine="openpyxl",
                            usecols=lambda c: c in ("Order Item ID", "HSN Code"))
@@ -50,9 +50,12 @@ def parse_flipkart_cashback(
     path: str,
     selected_gstin: Optional[str] = None,
     company_id: Optional[str] = None,
+    hsn_map: Optional[dict[str, str]] = None,
 ) -> list[NormalizedLine]:
     df = pd.read_excel(path, sheet_name="Cash Back Report", engine="openpyxl")
-    hsn_by_item = _hsn_by_order_item(path)
+    # this file's Sales Report first, then a persistent cross-month map (orders
+    # sold in an earlier file) supplied by the pipeline.
+    hsn_by_item = {**(hsn_map or {}), **flipkart_item_hsn_map(path)}
     lines: list[NormalizedLine] = []
 
     for i, row in df.iterrows():

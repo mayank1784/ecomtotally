@@ -48,6 +48,24 @@ def exported_periods(conn: sqlite3.Connection, company_id: str) -> list[tuple[st
     return [(r["period"], r["n"]) for r in rows]
 
 
+def save_flipkart_hsns(conn: sqlite3.Connection, company_id: str, mapping: dict) -> None:
+    """Remember Order Item ID -> HSN from a Sales Report (for cross-month cashback)."""
+    rows = [(company_id, k, v) for k, v in mapping.items() if k and v]
+    if rows:
+        conn.executemany(
+            "INSERT OR REPLACE INTO flipkart_item_hsn (company_id, order_item_id, hsn) "
+            "VALUES (?,?,?)", rows,
+        )
+        conn.commit()
+
+
+def load_flipkart_hsns(conn: sqlite3.Connection, company_id: str) -> dict:
+    rows = conn.execute(
+        "SELECT order_item_id, hsn FROM flipkart_item_hsn WHERE company_id=?", (company_id,)
+    ).fetchall()
+    return {r["order_item_id"]: r["hsn"] for r in rows}
+
+
 def delete_month(conn: sqlite3.Connection, company_id: str, period: str) -> dict:
     """Reset a month so it can be re-processed from scratch: drop its export-log
     rows (which otherwise block re-generation as 'already exported') and its

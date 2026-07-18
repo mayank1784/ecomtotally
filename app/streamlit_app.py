@@ -353,9 +353,18 @@ with tab_recon:
             ("Tax present where taxable", not any(i.kind == "taxable_no_tax" for i in r.invariant_issues)),
             ("Item/HSN queue clear", not r.blocked),
             ("Idempotent (no already-exported)", r.dup_exported == 0),
+            ("Cashback HSN resolved (no missing original)",
+             getattr(r, "cashback_hsn_unresolved", 0) == 0),
         ]
         for label, ok in checks:
             st.markdown(f"{'✅' if ok else '❌'} {label}")
+        if getattr(r, "cashback_hsn_unresolved", 0):
+            st.warning(
+                f"🏷️ {r.cashback_hsn_unresolved} cashback note(s) reference an order "
+                f"not seen in any Sales Report, so their HSN couldn't be resolved. "
+                f"Upload that order's original Flipkart Sales Report (any month) and "
+                f"re-process — the HSN is remembered across months."
+            )
 
         # Date-window check (§8): vouchers dated outside the filing month land in
         # a different GST period. With report_month policy they're clamped in.

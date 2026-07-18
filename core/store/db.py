@@ -97,6 +97,15 @@ CREATE TABLE IF NOT EXISTS hsn_rate (
     PRIMARY KEY (company_id, hsn)
 );
 
+-- Flipkart Order Item ID -> HSN, learned from every Sales Report and kept so a
+-- cashback note for an order sold in an EARLIER month can still resolve its HSN.
+CREATE TABLE IF NOT EXISTS flipkart_item_hsn (
+    company_id    TEXT NOT NULL,
+    order_item_id TEXT NOT NULL,
+    hsn           TEXT NOT NULL,
+    PRIMARY KEY (company_id, order_item_id)
+);
+
 -- Audit log of item-master changes (who/when/why a rate changed).
 CREATE TABLE IF NOT EXISTS audit_log (
     ts         TEXT,

@@ -55,3 +55,28 @@ def test_cashback_ledger_rate_matches_name():
     from decimal import Decimal
     xml = cashback_ledger_xml("Cashback @18% 392410", Decimal("18"), "392410")
     assert "<GSTRATE> 18</GSTRATE>" in xml and "<HSNCODE>392410</HSNCODE>" in xml
+
+
+def test_cashback_hsn_resolves_cross_month_via_persistent_map():
+    """A cashback note whose order was sold in an earlier file still gets its HSN
+    from the persisted Order Item ID -> HSN map (not just the current file)."""
+    import pandas as pd, tempfile, os
+    from core.store.db import connect
+    from core.store.companies import seed_defaults, get_company
+    from core.pipeline import process
+    conn = connect(":memory:"); seed_defaults(conn)
+    c = get_company(conn, "jain_delhi")
+    # month 1: full file -> learns Order Item -> HSN
+    r1 = process(c, {"flipkart": FLIPKART_XLSX}, conn, seed_new_items=True, period="2026-06")
+    assert r1.cashback_hsn_unresolved == 0
+    # month 2: cashback-only (Sales Report empty) -> must resolve from persistent map
+    cb = pd.ExcelFile(FLIPKART_XLSX).parse("Cash Back Report")
+    tmp = os.path.join(tempfile.gettempdir(), "fk_cb_only.xlsx")
+    with pd.ExcelWriter(tmp) as w:
+        pd.DataFrame({"Help": []}).to_excel(w, sheet_name="Help", index=False)
+        pd.DataFrame(columns=["Order Item ID", "HSN Code", "Seller GSTIN"]).to_excel(
+            w, sheet_name="Sales Report", index=False)
+        cb.to_excel(w, sheet_name="Cash Back Report", index=False)
+    r2 = process(c, {"flipkart": tmp}, conn, period="2026-06")
+    assert r2.cashback_hsn_unresolved == 0
+    assert all(l.hsn for v in r2.vouchers for l in v.cashback_lines)
