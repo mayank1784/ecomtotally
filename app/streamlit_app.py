@@ -94,8 +94,8 @@ def ss():
     s.setdefault("active_company", None)
     s.setdefault("uploads", {})          # report_type -> {path, name, gstins, detected}
     s.setdefault("result", None)
-    s.setdefault("agg_result", None)     # aggregated (state-wise) run
-    s.setdefault("consolidated", None)   # {path, name} of the reconciliation CSV
+    s.setdefault("agg_result", None)      # aggregated (state-wise) run
+    s.setdefault("aggregate_uploads", {}) # channel -> {path, name, file_id} of the aggregate report
     s.setdefault("period", PERIOD_DEFAULT)
     return s
 
@@ -150,11 +150,11 @@ def run_aggregate(seed=False):
     if not files:
         st.warning("Upload at least one report in **Import Data**.")
         return
-    cons = state["consolidated"]
+    agg_files = {ch: u["path"] for ch, u in state["aggregate_uploads"].items()}
     try:
         state["agg_result"] = process_aggregated(
             active, files, conn, period=state["period"], seed_new_items=seed,
-            consolidated_path=cons["path"] if cons else None,
+            aggregate_files=agg_files or None,
         )
     except Exception as e:  # noqa: BLE001
         state["agg_result"] = None
@@ -427,29 +427,34 @@ with tab_agg:
     if not active:
         st.info("Select a company in the sidebar.")
     else:
-        # ---- consolidated CSV for reconciliation ----
+        # ---- per-platform aggregate reports for reconciliation ----
         with st.container(border=True):
-            st.markdown("##### Consolidated file (optional) — for discrepancy check")
-            st.caption("A CSV/XLSX keyed by **State + HSN** with a taxable value "
-                       "(and qty). We roll our per-(state,HSN) totals up across all "
-                       "platforms and diff against it.")
-            cu = st.file_uploader("Consolidated CSV / XLSX", type=["csv", "xlsx", "xls"],
-                                  key="up_consolidated")
-            if cu is not None:
-                prev = state["consolidated"]
-                if not prev or prev.get("file_id") != cu.file_id:
-                    tmp = os.path.join(tempfile.gettempdir(), f"jainco_consolidated_{cu.name}")
-                    with open(tmp, "wb") as f:
-                        f.write(cu.getbuffer())
-                    state["consolidated"] = dict(path=tmp, name=cu.name, file_id=cu.file_id)
-                    state["agg_result"] = None
-            if state["consolidated"]:
-                cc1, cc2 = st.columns([4, 1])
-                cc1.caption(f"Loaded `{state['consolidated']['name']}`")
-                if cc2.button("Remove", key="rm_consolidated"):
-                    state["consolidated"] = None
-                    state["agg_result"] = None
-                    st.rerun()
+            st.markdown("##### Aggregate reports (optional) — per-platform discrepancy check")
+            st.caption("Each marketplace's own **(state, rate)** taxable summary. We "
+                       "roll our per-(state,HSN) net up to (state, rate) and diff. "
+                       "Flipkart carries both GSTINs (filtered to this company); "
+                       "Amazon/Meesho are per-company files.")
+            AGG_PLATFORMS = [("flipkart", "Flipkart aggregate"),
+                             ("amazon", "Amazon aggregate"),
+                             ("meesho", "Meesho aggregate")]
+            acols = st.columns(3)
+            for (ch, label), col in zip(AGG_PLATFORMS, acols):
+                au = col.file_uploader(label, type=["csv", "xlsx", "xls"], key=f"agg_up_{ch}")
+                if au is not None:
+                    prev = state["aggregate_uploads"].get(ch)
+                    if not prev or prev.get("file_id") != au.file_id:
+                        tmp = os.path.join(tempfile.gettempdir(), f"jainco_agg_{ch}_{au.name}")
+                        with open(tmp, "wb") as f:
+                            f.write(au.getbuffer())
+                        state["aggregate_uploads"][ch] = dict(path=tmp, name=au.name, file_id=au.file_id)
+                        state["agg_result"] = None
+                u = state["aggregate_uploads"].get(ch)
+                if u:
+                    col.caption(f"`{u['name']}`")
+                    if col.button("Remove", key=f"agg_rm_{ch}"):
+                        state["aggregate_uploads"].pop(ch, None)
+                        state["agg_result"] = None
+                        st.rerun()
 
         b1, b2 = st.columns(2)
         if b1.button("🧮 Build aggregated vouchers", type="primary"):
@@ -471,24 +476,25 @@ with tab_agg:
                 st.warning(f"{len(ar.divergences)} new item(s), {len(ar.hsn_issues)} HSN issue(s) — "
                            "resolve in **Manage Data** (or use *Build + auto-seed*).")
 
-            # ---- reconciliation vs consolidated ----
-            if state["consolidated"]:
-                st.markdown("##### Reconciliation vs consolidated file")
+            # ---- reconciliation vs aggregate reports ----
+            if state["aggregate_uploads"]:
+                st.markdown("##### Reconciliation vs aggregate reports")
                 mism = ar.recon_mismatches
                 if not mism:
-                    st.success(f"✅ All {len(ar.recon)} (state, HSN) rows match within tolerance.")
+                    st.success(f"✅ All {len(ar.recon)} (platform, state, rate) rows match "
+                               "within tolerance.")
                 else:
-                    st.error(f"⚠️ {len(mism)} (state, HSN) discrepancy(ies):")
+                    st.error(f"⚠️ {len(mism)} (platform, state, rate) discrepancy(ies) "
+                             "— shown first:")
                 show_table([{
-                    "State": r.state, "HSN": r.hsn, "Status": r.status,
-                    "Ours (value)": float(r.ours_value),
-                    "Ref (value)": None if r.ref_value is None else float(r.ref_value),
-                    "Δ value": None if r.value_diff is None else float(r.value_diff),
-                    "Ours qty": float(r.ours_qty),
-                    "Ref qty": None if r.ref_qty is None else float(r.ref_qty),
-                } for r in (mism or ar.recon)[:1000]], hide_index=True, use_container_width=True)
+                    "Platform": r.channel, "State": r.state, "Rate %": float(r.rate),
+                    "Status": r.status,
+                    "Ours (taxable)": float(r.ours_value),
+                    "Aggregate": None if r.ref_value is None else float(r.ref_value),
+                    "Δ": None if r.value_diff is None else float(r.value_diff),
+                } for r in ar.recon[:2000]], hide_index=True, use_container_width=True)
             else:
-                st.info("Upload a consolidated file above to check for discrepancies.")
+                st.info("Upload one or more aggregate reports above to check for discrepancies.")
 
             # ---- aggregated rows ----
             with st.expander(f"Aggregated rows ({len(ar.rows)}) — per (platform, state, HSN)"):
@@ -506,7 +512,7 @@ with tab_agg:
 
             # ---- download ----
             st.divider()
-            block_recon = bool(state["consolidated"]) and bool(ar.recon_mismatches)
+            block_recon = bool(state["aggregate_uploads"]) and bool(ar.recon_mismatches)
             override = st.checkbox("Override — generate despite discrepancies / item issues",
                                    value=not (ar.blocked or block_recon), key="agg_override")
             can = (not ar.blocked and not block_recon) or override

@@ -9,6 +9,12 @@ MEESHO_SALES = str(DATA / "meesho_tcs_sales.xlsx")
 MEESHO_RETURNS = str(DATA / "meesho_tcs_sales_return.xlsx")
 FLIPKART_XLSX = str(DATA / "flipkart.xlsx")
 
+# Per-platform aggregate (state, rate) taxable-value reports for reconciliation.
+AGG = DATA / "aggregate"
+AMAZON_AGG = str(AGG / "amazon_aggregate.csv")
+MEESHO_AGG = str(AGG / "meesho_aggregate.csv")
+FLIPKART_AGG = str(AGG / "flipkart_aggregate.csv")
+
 # The two registrations sharing PAN AZYPK0127D1Z.
 GSTIN_DELHI = "07AZYPK0127D1ZE"
 GSTIN_WB = "19AZYPK0127D1Z9"

@@ -20,8 +20,14 @@ from core.transform.aggregate import build_aggregated_vouchers, aggregate_rows
 from core.tally.xml_writer import write_envelope, voucher_xml
 from core.tally.masters import collect_masters
 from core.validate.reconcile import check_invariants
-from core.validate.consolidated import rollup_state_hsn, reconcile
-from tests.fixtures import AMAZON_CSV, FLIPKART_XLSX, MEESHO_SALES, MEESHO_RETURNS, GSTIN_DELHI
+from core.validate.consolidated import rollup_channel_state_rate, reconcile
+from core.parsers.aggregate_reports import (
+    parse_amazon_aggregate, parse_meesho_aggregate, parse_flipkart_aggregate,
+)
+from tests.fixtures import (
+    AMAZON_CSV, FLIPKART_XLSX, MEESHO_SALES, MEESHO_RETURNS, GSTIN_DELHI, GSTIN_WB,
+    AMAZON_AGG, MEESHO_AGG, FLIPKART_AGG,
+)
 
 pytestmark = pytest.mark.skipif(
     not os.path.exists(FLIPKART_XLSX), reason="June 2026 fixtures not present"
@@ -113,17 +119,59 @@ def test_voucher_number_is_channel_state_month():
     assert all(len(x.vch_number) <= 16 for x in vs)
 
 
-def test_rollup_matches_itself_when_reconciled_against_own_totals(tmp_path):
-    """A consolidated CSV built from our own rollup must reconcile clean."""
+# ---- aggregate-report parsers -------------------------------------------------
+
+def test_amazon_aggregate_parses_state_and_rate():
+    m = parse_amazon_aggregate(AMAZON_AGG)
+    assert ("Odisha", Decimal("18")) in m          # "21-Odisha", 0.18
+    assert ("Andhra Pradesh", Decimal("18")) in m   # "37-Andhra Pradesh" -> new AP code
+    assert m[("Odisha", Decimal("18"))] == Decimal("819.49")
+
+
+def test_meesho_aggregate_wide_melt_and_negative():
+    m = parse_meesho_aggregate(MEESHO_AGG)
+    assert ("Chhattisgarh", Decimal("5")) in m      # "CHATTISGARH" alias
+    # Manipur 5% is net-negative in the source — netting must be preserved.
+    assert m[("Manipur", Decimal("5"))] < 0
+
+
+def test_flipkart_aggregate_filters_by_gstin():
+    delhi = parse_flipkart_aggregate(FLIPKART_AGG, GSTIN_DELHI)
+    wb = parse_flipkart_aggregate(FLIPKART_AGG, GSTIN_WB)
+    # WB rows are a small subset; the two GSTINs don't share keys' values
+    assert wb and delhi
+    assert ("West Bengal", Decimal("18")) in wb
+    # a Delhi-only state must be absent from the WB slice
+    assert ("Kerala", Decimal("5")) in delhi
+    assert ("Kerala", Decimal("5")) not in wb
+
+
+# ---- reconciliation against the real aggregate reports ------------------------
+
+def test_amazon_meesho_reconcile_clean_for_delhi():
+    """Our per-order -> aggregated Amazon & Meesho totals match the marketplace
+    aggregate reports to within tolerance (the reports are Delhi's)."""
+    c = resolve_company(GSTIN_DELHI)
+    _, rows = build_aggregated_vouchers(_all_lines(), c, period="2026-06")
+    recon = reconcile(rows, {"amazon": AMAZON_AGG, "meesho": MEESHO_AGG}, c.gstin)
+    bad = [r for r in recon if r.status != "ok"]
+    assert not bad, [(r.channel, r.state, float(r.rate), r.status, float(r.value_diff or 0)) for r in bad][:8]
+
+
+def test_self_reconcile_is_clean(tmp_path):
+    """An aggregate file built from our own rollup reconciles with zero mismatch."""
     import csv
     c = resolve_company(GSTIN_DELHI)
     _, rows = build_aggregated_vouchers(_all_lines(), c, period="2026-06")
-    roll = rollup_state_hsn(rows)
-    p = tmp_path / "consolidated.csv"
+    roll = rollup_channel_state_rate(rows)
+    # emit an Amazon-format file (Place Of Supply, Rate, Taxable Value) from ours
+    p = tmp_path / "amazon_like.csv"
     with open(p, "w", newline="") as f:
         w = csv.writer(f)
-        w.writerow(["State", "HSN", "Taxable Value", "Qty"])
-        for (st, hsn), (val, qty) in roll.items():
-            w.writerow([st, hsn, val, qty])
-    recon = reconcile(rows, str(p))
-    assert all(r.status == "ok" for r in recon), [r for r in recon if r.status != "ok"][:5]
+        w.writerow(["Place Of Supply", "Rate", "Taxable Value"])
+        for (ch, st, rate), val in roll.items():
+            if ch == "amazon":
+                w.writerow([st, float(rate) / 100, val])
+    recon = reconcile(rows, {"amazon": str(p)})
+    assert recon and all(r.status == "ok" for r in recon), \
+        [r for r in recon if r.status != "ok"][:5]

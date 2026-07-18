@@ -179,7 +179,7 @@ def process_aggregated(
     conn: sqlite3.Connection,
     period: Optional[str] = None,
     seed_new_items: bool = False,
-    consolidated_path: Optional[str] = None,
+    aggregate_files: Optional[dict[str, str]] = None,   # channel -> aggregate report path
 ) -> AggregateResult:
     from core.transform.aggregate import build_aggregated_vouchers
     from core.validate.consolidated import reconcile
@@ -196,7 +196,7 @@ def process_aggregated(
 
     vouchers, rows = build_aggregated_vouchers(lines, company, period=period)
     invariant_issues = check_invariants(vouchers)
-    recon = reconcile(rows, consolidated_path) if consolidated_path else []
+    recon = reconcile(rows, aggregate_files, company.gstin or None) if aggregate_files else []
 
     return AggregateResult(
         lines=lines, vouchers=vouchers, rows=rows, divergences=divergences,
