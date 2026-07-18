@@ -36,7 +36,7 @@ from core.store.companies import (
 )
 from core.config import Company
 from core.detect import detect_file
-from core.pipeline import process
+from core.pipeline import process, process_aggregated
 from core.master.item_master import ItemMaster
 from core.validate.hsn import save_remap, save_hsn_rate, load_remaps
 from core.transform.voucher_builder import build_vouchers
@@ -94,6 +94,8 @@ def ss():
     s.setdefault("active_company", None)
     s.setdefault("uploads", {})          # report_type -> {path, name, gstins, detected}
     s.setdefault("result", None)
+    s.setdefault("agg_result", None)     # aggregated (state-wise) run
+    s.setdefault("consolidated", None)   # {path, name} of the reconciliation CSV
     s.setdefault("period", PERIOD_DEFAULT)
     return s
 
@@ -140,9 +142,29 @@ def run_process(seed=False):
         st.error(f"Processing failed: {e}")
 
 
-tab_co, tab_import, tab_manage, tab_custom, tab_recon, tab_gen, tab_hist = st.tabs(
+def run_aggregate(seed=False):
+    if not active:
+        st.error("Select a company first.")
+        return
+    files = {rt: u["path"] for rt, u in state["uploads"].items()}
+    if not files:
+        st.warning("Upload at least one report in **Import Data**.")
+        return
+    cons = state["consolidated"]
+    try:
+        state["agg_result"] = process_aggregated(
+            active, files, conn, period=state["period"], seed_new_items=seed,
+            consolidated_path=cons["path"] if cons else None,
+        )
+    except Exception as e:  # noqa: BLE001
+        state["agg_result"] = None
+        st.error(f"Aggregation failed: {e}")
+
+
+tab_co, tab_import, tab_manage, tab_custom, tab_recon, tab_agg, tab_gen, tab_hist = st.tabs(
     ["🏢 Tally Company", "📥 Import Data", "🛠 Manage Data",
-     "⚙️ Customize Master", "✅ Reconciliation", "📤 Generate XML", "🕘 History"]
+     "⚙️ Customize Master", "✅ Reconciliation", "🧮 Aggregated (state-wise)",
+     "📤 Generate XML", "🕘 History"]
 )
 
 # ============================ TALLY COMPANY ===================================
@@ -394,6 +416,115 @@ with tab_recon:
             with st.expander(f"{len(r.invariant_issues)} invariant issue(s)"):
                 show_table([dict(number=i.vch_number, type=i.vch_type, kind=i.kind, detail=i.detail)
                               for i in r.invariant_issues[:500]], hide_index=True, use_container_width=True)
+
+# ==================== AGGREGATED (STATE-WISE) =================================
+with tab_agg:
+    st.subheader("Aggregated state-wise vouchers")
+    st.caption("One consolidated voucher per **(platform, state)** for the month: "
+               "every HSN's sales, returns and Flipkart cashback are netted (plus/minus) "
+               "into a single stock line, tax recomputed as round(net × rate). "
+               "Net-negative HSNs go to a per-state **eCom Credit Note**.")
+    if not active:
+        st.info("Select a company in the sidebar.")
+    else:
+        # ---- consolidated CSV for reconciliation ----
+        with st.container(border=True):
+            st.markdown("##### Consolidated file (optional) — for discrepancy check")
+            st.caption("A CSV/XLSX keyed by **State + HSN** with a taxable value "
+                       "(and qty). We roll our per-(state,HSN) totals up across all "
+                       "platforms and diff against it.")
+            cu = st.file_uploader("Consolidated CSV / XLSX", type=["csv", "xlsx", "xls"],
+                                  key="up_consolidated")
+            if cu is not None:
+                prev = state["consolidated"]
+                if not prev or prev.get("file_id") != cu.file_id:
+                    tmp = os.path.join(tempfile.gettempdir(), f"jainco_consolidated_{cu.name}")
+                    with open(tmp, "wb") as f:
+                        f.write(cu.getbuffer())
+                    state["consolidated"] = dict(path=tmp, name=cu.name, file_id=cu.file_id)
+                    state["agg_result"] = None
+            if state["consolidated"]:
+                cc1, cc2 = st.columns([4, 1])
+                cc1.caption(f"Loaded `{state['consolidated']['name']}`")
+                if cc2.button("Remove", key="rm_consolidated"):
+                    state["consolidated"] = None
+                    state["agg_result"] = None
+                    st.rerun()
+
+        b1, b2 = st.columns(2)
+        if b1.button("🧮 Build aggregated vouchers", type="primary"):
+            run_aggregate()
+        if b2.button("🧮 Build + auto-seed new items"):
+            run_aggregate(seed=True)
+
+        ar = state["agg_result"]
+        if ar:
+            from collections import Counter as _C
+            by_type = _C(v.vch_type for v in ar.vouchers)
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("Vouchers", len(ar.vouchers))
+            m2.metric("Sales", by_type.get("eCom Sales", 0))
+            m3.metric("Credit Notes", by_type.get("eCom Credit Note", 0))
+            m4.metric("HSN rows", len(ar.rows))
+
+            if ar.divergences or ar.hsn_issues:
+                st.warning(f"{len(ar.divergences)} new item(s), {len(ar.hsn_issues)} HSN issue(s) — "
+                           "resolve in **Manage Data** (or use *Build + auto-seed*).")
+
+            # ---- reconciliation vs consolidated ----
+            if state["consolidated"]:
+                st.markdown("##### Reconciliation vs consolidated file")
+                mism = ar.recon_mismatches
+                if not mism:
+                    st.success(f"✅ All {len(ar.recon)} (state, HSN) rows match within tolerance.")
+                else:
+                    st.error(f"⚠️ {len(mism)} (state, HSN) discrepancy(ies):")
+                show_table([{
+                    "State": r.state, "HSN": r.hsn, "Status": r.status,
+                    "Ours (value)": float(r.ours_value),
+                    "Ref (value)": None if r.ref_value is None else float(r.ref_value),
+                    "Δ value": None if r.value_diff is None else float(r.value_diff),
+                    "Ours qty": float(r.ours_qty),
+                    "Ref qty": None if r.ref_qty is None else float(r.ref_qty),
+                } for r in (mism or ar.recon)[:1000]], hide_index=True, use_container_width=True)
+            else:
+                st.info("Upload a consolidated file above to check for discrepancies.")
+
+            # ---- aggregated rows ----
+            with st.expander(f"Aggregated rows ({len(ar.rows)}) — per (platform, state, HSN)"):
+                show_table([{
+                    "Platform": r.channel, "State": r.state, "HSN": r.hsn,
+                    "Rate %": float(r.rate), "Net qty": float(r.qty),
+                    "Net value": float(r.taxable), "Tax": float(r.tax),
+                    "Cashback?": "Y" if r.has_cashback else "",
+                } for r in ar.rows[:2000]], hide_index=True, use_container_width=True)
+
+            if ar.invariant_issues:
+                with st.expander(f"{len(ar.invariant_issues)} invariant issue(s)"):
+                    show_table([dict(number=i.vch_number, type=i.vch_type, kind=i.kind, detail=i.detail)
+                                  for i in ar.invariant_issues[:500]], hide_index=True, use_container_width=True)
+
+            # ---- download ----
+            st.divider()
+            block_recon = bool(state["consolidated"]) and bool(ar.recon_mismatches)
+            override = st.checkbox("Override — generate despite discrepancies / item issues",
+                                   value=not (ar.blocked or block_recon), key="agg_override")
+            can = (not ar.blocked and not block_recon) or override
+            if not can:
+                st.error("Blocked by discrepancies or unresolved item/HSN issues. Tick override to force.")
+            if st.button("📤 Generate aggregated XML", type="primary",
+                         disabled=not can or not ar.vouchers):
+                masters = collect_masters(ar.vouchers, active)
+                fname = (f"{active.tally_name.replace(' ', '_')}_{active.gstin}_"
+                         f"{state['period']}_aggregated.xml")
+                out_path = os.path.join(tempfile.gettempdir(), fname)
+                with open(out_path, "w", encoding="utf-8") as f:
+                    write_envelope(f, active, ar.vouchers, masters)
+                record_exported(conn, active.company_id, ar.vouchers, state["period"])
+                with open(out_path, "rb") as f:
+                    st.download_button("⬇ Download " + fname, f, file_name=fname,
+                                       mime="application/xml")
+                st.success(f"Generated {len(ar.vouchers)} aggregated vouchers → recorded in export log.")
 
 # ============================ GENERATE ========================================
 with tab_gen:

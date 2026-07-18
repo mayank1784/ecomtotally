@@ -140,3 +140,20 @@ def canonical_state(raw: str) -> str:
     if n == "":
         return ""
     return _CANON_BY_NORM.get(n) or str(raw).strip().title()
+
+
+# canonical state name -> its GST state code. Where two codes share a name
+# (25/26 merged UT; 28/37 Andhra Pradesh) the FIRST code wins, so the mapping is
+# deterministic and stable — it only needs to be a short, unique-per-state token
+# for aggregated voucher numbers, not a filing code.
+_NAME_TO_CODE: dict[str, str] = {}
+for _code, _name in STATE_CODE_TO_NAME.items():
+    _NAME_TO_CODE.setdefault(_name, _code)
+
+
+def state_code(state_name: str) -> str:
+    """Canonical state name -> 2-digit GST state code (e.g. 'West Bengal' -> '19').
+
+    Used to build compact, stable per-state voucher numbers. Unknown names fall
+    back to '00' so numbering never crashes (the name is surfaced elsewhere)."""
+    return _NAME_TO_CODE.get(canonical_state(state_name), "00")

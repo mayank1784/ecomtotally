@@ -97,6 +97,17 @@ class ProcessResult:
         return list(rows.values())
 
 
+def _parse_all(company: Company, files: dict[str, str], conn: sqlite3.Connection) -> list[NormalizedLine]:
+    """Parse every uploaded report into normalized, GSTIN-filtered lines."""
+    lines: list[NormalizedLine] = []
+    for report_type, path in files.items():
+        if report_type == "flipkart":
+            lines.extend(_parse_flipkart(path, company, conn))
+        else:
+            lines.extend(_parse(report_type, path, company))
+    return lines
+
+
 def process(
     company: Company,
     files: dict[str, str],       # report_type -> path
@@ -105,12 +116,7 @@ def process(
     period: Optional[str] = None,   # 'YYYY-MM' — for report_month date clamping
 ) -> ProcessResult:
     # 1. parse + filter to the company's GSTIN
-    lines: list[NormalizedLine] = []
-    for report_type, path in files.items():
-        if report_type == "flipkart":
-            lines.extend(_parse_flipkart(path, company, conn))
-        else:
-            lines.extend(_parse(report_type, path, company))
+    lines = _parse_all(company, files, conn)
     cashback_hsn_unresolved = sum(1 for ln in lines if ln.is_cashback and not ln.hsn)
 
     # 2. apply remembered HSN conversions, then validate HSN + item divergence
@@ -137,4 +143,63 @@ def process(
         divergences=divergences, hsn_issues=hsn_issues,
         invariant_issues=invariant_issues, summary=summary, dup_exported=dup,
         cashback_hsn_unresolved=cashback_hsn_unresolved,
+    )
+
+
+# --------------------------------------------------------------------------
+# Aggregated-voucher pipeline (this branch's alternative): one voucher per
+# (channel, state) with every HSN netted across all files, reconciled against a
+# consolidated CSV. Shares parsing / item-master / HSN validation with process().
+# --------------------------------------------------------------------------
+
+@dataclass
+class AggregateResult:
+    lines: list[NormalizedLine]
+    vouchers: list[Voucher]
+    rows: list                       # list[AggRow]
+    divergences: list[Divergence]
+    hsn_issues: list[HsnIssue]
+    invariant_issues: list[Issue]
+    recon: list = field(default_factory=list)     # list[ReconRow]; empty if no consolidated file
+    period: Optional[str] = None
+    cashback_hsn_unresolved: int = 0
+
+    @property
+    def blocked(self) -> bool:
+        return bool(self.divergences) or any(i.kind != "rate_vs_master" for i in self.hsn_issues)
+
+    @property
+    def recon_mismatches(self) -> list:
+        return [r for r in self.recon if r.status != "ok"]
+
+
+def process_aggregated(
+    company: Company,
+    files: dict[str, str],
+    conn: sqlite3.Connection,
+    period: Optional[str] = None,
+    seed_new_items: bool = False,
+    consolidated_path: Optional[str] = None,
+) -> AggregateResult:
+    from core.transform.aggregate import build_aggregated_vouchers
+    from core.validate.consolidated import reconcile
+
+    lines = _parse_all(company, files, conn)
+    cashback_hsn_unresolved = sum(1 for ln in lines if ln.is_cashback and not ln.hsn)
+
+    apply_remaps(lines, load_remaps(conn, company.company_id))
+    im = ItemMaster(conn, company)
+    if seed_new_items:
+        im.auto_seed_new_items(lines)
+    divergences = im.detect(lines)
+    hsn_issues = validate_hsn(lines, load_hsn_rates(conn, company.company_id))
+
+    vouchers, rows = build_aggregated_vouchers(lines, company, period=period)
+    invariant_issues = check_invariants(vouchers)
+    recon = reconcile(rows, consolidated_path) if consolidated_path else []
+
+    return AggregateResult(
+        lines=lines, vouchers=vouchers, rows=rows, divergences=divergences,
+        hsn_issues=hsn_issues, invariant_issues=invariant_issues, recon=recon,
+        period=period, cashback_hsn_unresolved=cashback_hsn_unresolved,
     )
