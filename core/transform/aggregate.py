@@ -149,6 +149,10 @@ def build_aggregated_vouchers(
         prefix = _CHAN_PREFIX.get(channel, channel.upper()[:3])
         base_no = f"{prefix}-{code}-{yymm}"
 
+        # Per (channel, state): positive-net HSNs go to the eCom Sales voucher,
+        # negative-net HSNs to a separate eCom Credit Note (suffixed /C). So a
+        # state with only sales gets one voucher per channel (the ~3-per-state
+        # base case); a state with net-refunded HSNs also gets a credit note.
         pos: list[InventoryLine] = []
         neg: list[InventoryLine] = []
         for r in grp:
