@@ -55,6 +55,15 @@ PLATFORMS = [
 ]
 PERIOD_DEFAULT = "2026-06"
 
+# Sample aggregate-report templates (state, rate) users can download as a guide.
+from pathlib import Path
+SAMPLES_DIR = Path(__file__).resolve().parent.parent / "samples" / "aggregate"
+AGG_SAMPLES = [
+    ("flipkart", "Flipkart", SAMPLES_DIR / "flipkart_aggregate_sample.csv"),
+    ("amazon", "Amazon", SAMPLES_DIR / "amazon_aggregate_sample.csv"),
+    ("meesho", "Meesho", SAMPLES_DIR / "meesho_aggregate_sample.csv"),
+]
+
 
 def get_conn():
     # A fresh connection per script run — NOT @st.cache_resource. Streamlit reruns
@@ -435,6 +444,16 @@ with tab_agg:
                        "roll our per-(state,HSN) net up to (state, rate) and diff. "
                        "Flipkart carries both GSTINs (filtered to this company); "
                        "Amazon/Meesho are per-company files.")
+
+            # Sample templates — the exact format each aggregate file must follow.
+            st.caption("📄 Sample templates (headers + a few example rows):")
+            scols = st.columns(len(AGG_SAMPLES))
+            for (ch, label, path), col in zip(AGG_SAMPLES, scols):
+                if path.exists():
+                    col.download_button(f"⬇ {label} sample", path.read_bytes(),
+                                        file_name=path.name, mime="text/csv",
+                                        key=f"agg_sample_{ch}")
+
             AGG_PLATFORMS = [("flipkart", "Flipkart aggregate"),
                              ("amazon", "Amazon aggregate"),
                              ("meesho", "Meesho aggregate")]
