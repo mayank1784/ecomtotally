@@ -46,6 +46,20 @@ def test_parse_voucher_types_dedup():
 
 # ---- import response parsing -------------------------------------------------
 
+def test_parse_vouchers_and_request_scoped():
+    req = tc.vouchers_request("Jain & Co", "20260601", "20260630")
+    assert "<SVCURRENTCOMPANY>Jain &amp; Co</SVCURRENTCOMPANY>" in req
+    assert "<SVFROMDATE>20260601</SVFROMDATE>" in req and "<SVTODATE>20260630</SVTODATE>" in req
+    assert "<TYPE>Voucher</TYPE>" in req
+    xml = ("<ENVELOPE>"
+           "<VOUCHER><VOUCHERNUMBER>FLP-19-2606</VOUCHERNUMBER>"
+           "<VOUCHERTYPENAME>eCom Sales</VOUCHERTYPENAME></VOUCHER>"
+           "<VOUCHER><VOUCHERNUMBER>MI-2606-1/C</VOUCHERNUMBER>"
+           "<VOUCHERTYPENAME>eCom Return</VOUCHERTYPENAME></VOUCHER></ENVELOPE>")
+    got = tc.parse_vouchers(xml)
+    assert ("eCom Sales", "FLP-19-2606") in got and ("eCom Return", "MI-2606-1/C") in got
+
+
 def test_parse_import_success():
     xml = ("<ENVELOPE><HEADER><STATUS>1</STATUS></HEADER><BODY><DATA><IMPORTRESULT>"
            "<CREATED>105</CREATED><ALTERED>0</ALTERED><IGNORED>0</IGNORED>"

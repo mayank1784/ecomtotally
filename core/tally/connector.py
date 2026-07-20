@@ -91,6 +91,36 @@ def _collection_request(collection_type: str, company: Optional[str] = None) -> 
     )
 
 
+def vouchers_request(company: Optional[str], from_date: str, to_date: str) -> str:
+    """Export the voucher register for a date range (YYYYMMDD), fetching just the
+    number + type so we can tell which vouchers are already in Tally."""
+    scope = f"<SVCURRENTCOMPANY>{_esc(company)}</SVCURRENTCOMPANY>" if company else ""
+    return (
+        "<ENVELOPE>"
+        "<HEADER><VERSION>1</VERSION><TALLYREQUEST>Export</TALLYREQUEST>"
+        "<TYPE>Collection</TYPE><ID>VchList</ID></HEADER>"
+        "<BODY><DESC><STATICVARIABLES>"
+        "<SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>"
+        f"{scope}<SVFROMDATE>{from_date}</SVFROMDATE><SVTODATE>{to_date}</SVTODATE>"
+        "</STATICVARIABLES><TDL><TDLMESSAGE>"
+        '<COLLECTION NAME="VchList" ISMODIFY="No"><TYPE>Voucher</TYPE>'
+        "<FETCH>VOUCHERNUMBER, VOUCHERTYPENAME, DATE</FETCH>"
+        "</COLLECTION></TDLMESSAGE></TDL></DESC></BODY></ENVELOPE>"
+    )
+
+
+def parse_vouchers(text: str) -> set[tuple[str, str]]:
+    """{(voucher-type, voucher-number)} present in a voucher-register export."""
+    tree = _tree(text)
+    out: set[tuple[str, str]] = set()
+    for v in tree.iter("VOUCHER"):
+        num = (v.findtext("VOUCHERNUMBER") or "").strip()
+        vt = (v.findtext("VOUCHERTYPENAME") or v.get("VCHTYPE") or "").strip()
+        if num and vt:
+            out.add((vt, num))
+    return out
+
+
 def companies_request() -> str:
     return _collection_request("Company")   # global — not company-scoped
 
@@ -233,6 +263,15 @@ def fetch_existing_masters(host: str, port: int, company: str,
         stock_items=existing_stock_items(host, port, company, timeout),
         units=existing_units(host, port, company, timeout),
     )
+
+
+def existing_vouchers(host: str, port: int, company: str, from_date: str, to_date: str,
+                      timeout: float = 90.0) -> set[tuple[str, str]]:
+    """{(voucher-type, voucher-number)} already booked in ``company`` between
+    from_date and to_date (YYYYMMDD). Used to skip re-importing vouchers that are
+    already in Tally (idempotency against Tally itself, not just our export log)."""
+    return parse_vouchers(_post(host, port, vouchers_request(company, from_date, to_date),
+                                timeout=timeout))
 
 
 def import_xml(xml: str, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT,

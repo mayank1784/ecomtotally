@@ -4,12 +4,14 @@ the dashboard surfaces. Framework-agnostic (no Streamlit import here)."""
 
 from __future__ import annotations
 
+import os
 import sqlite3
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Optional
 
 from core.config import Company
+from core.log import log, log_exception
 from core.model import NormalizedLine
 from core.parsers.amazon_b2c import parse_amazon_b2c
 from core.parsers.meesho import parse_meesho_sales, parse_meesho_returns
@@ -87,6 +89,7 @@ class ProcessResult:
     summary: dict
     dup_exported: int = 0
     cashback_hsn_unresolved: int = 0   # cashback notes with no HSN (never-seen order)
+    parse_errors: list = field(default_factory=list)   # (report_type, message) per failed file
 
     @property
     def blocked(self) -> bool:
@@ -127,15 +130,27 @@ _REPORT_LABEL = {
 
 
 def _parse_all(company: Company, files: dict[str, str], conn: sqlite3.Connection,
-               progress=_noop) -> list[NormalizedLine]:
-    """Parse every uploaded report into normalized, GSTIN-filtered lines."""
+               progress=_noop, errors: Optional[list] = None) -> list[NormalizedLine]:
+    """Parse every uploaded report into normalized, GSTIN-filtered lines.
+
+    Each file is parsed independently: a wrong/corrupt report (e.g. an Amazon CSV
+    dropped into the Meesho slot) is logged and skipped with an error recorded in
+    ``errors`` — one bad upload never aborts the whole run."""
     lines: list[NormalizedLine] = []
     for report_type, path in files.items():
-        progress(f"Parsing {_REPORT_LABEL.get(report_type, report_type)}…")
-        if report_type == "flipkart":
-            lines.extend(_parse_flipkart(path, company, conn))
-        else:
-            lines.extend(_parse(report_type, path, company))
+        label = _REPORT_LABEL.get(report_type, report_type)
+        progress(f"Parsing {label}…")
+        try:
+            got = (_parse_flipkart(path, company, conn) if report_type == "flipkart"
+                   else _parse(report_type, path, company))
+            lines.extend(got)
+            log("parse.ok", report=report_type, rows=len(got))
+        except Exception as e:  # noqa: BLE001 — surface which file failed, keep going
+            log_exception("parse.failed", e, report=report_type,
+                          file=os.path.basename(str(path)))
+            if errors is not None:
+                errors.append((report_type, f"{type(e).__name__}: {e}"))
+            progress(f"⚠ {label} could not be parsed — skipped (see Logs)")
     return lines
 
 
@@ -147,8 +162,10 @@ def process(
     period: Optional[str] = None,   # 'YYYY-MM' — for report_month date clamping
     progress=_noop,                 # optional callback(str) for UI progress
 ) -> ProcessResult:
+    log("process.start", company=company.company_id, files=len(files), period=period)
     # 1. parse + filter to the company's GSTIN
-    lines = _parse_all(company, files, conn, progress)
+    parse_errors: list = []
+    lines = _parse_all(company, files, conn, progress, parse_errors)
     cashback_hsn_unresolved = sum(1 for ln in lines if ln.is_cashback and not ln.hsn)
 
     # 2. apply remembered HSN conversions, then validate HSN + item divergence
@@ -173,11 +190,14 @@ def process(
     new_vouchers = [v for v in vouchers if (v.vch_type, v.vch_number) not in done]
     dup = len(vouchers) - len(new_vouchers)
 
+    log("process.done", vouchers=len(vouchers), new=len(new_vouchers), dup=dup,
+        divergences=len(divergences), hsn_issues=len(hsn_issues),
+        parse_errors=len(parse_errors))
     return ProcessResult(
         lines=lines, vouchers=vouchers, new_vouchers=new_vouchers,
         divergences=divergences, hsn_issues=hsn_issues,
         invariant_issues=invariant_issues, summary=summary, dup_exported=dup,
-        cashback_hsn_unresolved=cashback_hsn_unresolved,
+        cashback_hsn_unresolved=cashback_hsn_unresolved, parse_errors=parse_errors,
     )
 
 
@@ -198,6 +218,7 @@ class AggregateResult:
     recon: list = field(default_factory=list)     # list[ReconRow]; empty if no consolidated file
     period: Optional[str] = None
     cashback_hsn_unresolved: int = 0
+    parse_errors: list = field(default_factory=list)
 
     @property
     def blocked(self) -> bool:
@@ -225,7 +246,9 @@ def process_aggregated(
     from core.transform.aggregate import build_aggregated_vouchers
     from core.validate.consolidated import reconcile
 
-    lines = _parse_all(company, files, conn, progress)
+    log("aggregate.start", company=company.company_id, files=len(files), period=period)
+    parse_errors: list = []
+    lines = _parse_all(company, files, conn, progress, parse_errors)
     cashback_hsn_unresolved = sum(1 for ln in lines if ln.is_cashback and not ln.hsn)
 
     progress("Checking item master & HSN…")
@@ -245,9 +268,13 @@ def process_aggregated(
     else:
         recon = []
     progress(f"Done — {len(vouchers):,} vouchers.")
+    log("aggregate.done", vouchers=len(vouchers), rows=len(rows),
+        recon_mismatch=sum(1 for r in recon if r.status != "ok"),
+        parse_errors=len(parse_errors))
 
     return AggregateResult(
         lines=lines, vouchers=vouchers, rows=rows, divergences=divergences,
         hsn_issues=hsn_issues, invariant_issues=invariant_issues, recon=recon,
         period=period, cashback_hsn_unresolved=cashback_hsn_unresolved,
+        parse_errors=parse_errors,
     )

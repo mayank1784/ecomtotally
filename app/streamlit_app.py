@@ -84,51 +84,109 @@ def build_envelope_str(active, vouchers, masters_xml) -> str:
     return buf.getvalue()
 
 
+def _period_range(period: str) -> tuple[str, str]:
+    """'YYYY-MM' -> (YYYYMMDD start, YYYYMMDD end) for the month."""
+    from calendar import monthrange
+    yr, mo = (int(x) for x in period.split("-"))
+    return f"{yr:04d}{mo:02d}01", f"{yr:04d}{mo:02d}{monthrange(yr, mo)[1]:02d}"
+
+
 def import_to_tally(active, vouchers, period, key, include_masters=True):
-    """One-click direct import into a running Tally: guard the open company, build
-    only the masters Tally is missing, POST, show the result, record on success."""
+    """One-click direct import into a running Tally: guard the open company, skip
+    vouchers already in Tally, create only missing masters, then import the new
+    vouchers in batches with a progress bar. Every step is logged."""
+    from core.tally.connector import (ping, import_xml, fetch_existing_masters,
+                                      existing_vouchers)
+    from core.tally.masters import collect_masters, collect_voucher_types
+    from core.log import log, log_exception
+
     host, port = state["tally_host"], int(state["tally_port"])
     if not st.button(f"📤 Import directly into Tally ({host}:{port})", key=key,
                      disabled=not vouchers):
         return
-    from core.tally.connector import ping, import_xml, fetch_existing_masters
-    from core.tally.masters import collect_masters, collect_voucher_types
-    res = None
-    with st.status(f"Connecting to Tally at {host}:{port}…", expanded=True) as status:
-        pr = ping(host, port, timeout=5)
-        if not pr.reachable:
-            status.update(label="Cannot reach Tally", state="error")
-            st.error(f"Tally not reachable at {host}:{port}. Set the address in "
-                     f"**🔌 Tally Connect** or the start screen. ({pr.error})")
-            return
-        status.write(f"Connected. Open companies: {', '.join(pr.companies) or '—'}")
-        if active.tally_name not in pr.companies:
-            status.update(label="Target company not open in Tally", state="error")
-            st.error(f"**{active.tally_name}** is not open in Tally (open there: "
-                     f"{', '.join(pr.companies) or 'none'}). Open the matching company "
-                     "in Tally and retry — importing into the wrong company is blocked.")
-            return
-        masters = ""
-        if include_masters:
-            status.write("Fetching existing masters (to create only what's missing)…")
-            em = fetch_existing_masters(host, port, active.tally_name)
-            vt = collect_voucher_types(active, existing=em.voucher_types)
-            mk = collect_masters(vouchers, active, existing_ledgers=em.ledgers,
-                                 existing_stock=em.stock_items, existing_units=em.units)
-            masters = (vt + "\n" + mk) if vt else mk
-        status.write(f"Importing {len(vouchers)} vouchers…")
-        res = import_xml(build_envelope_str(active, vouchers, masters), host, port)
-        status.update(label="Import finished ✓" if res.ok else "Tally reported problems",
-                      state="complete" if res.ok else "error", expanded=False)
-    if res and res.ok:
-        record_exported(conn, active.company_id, vouchers, period)
-        st.success(f"✓ Imported into Tally — {res.summary}. Recorded in export log.")
-    elif res:
-        st.error(f"Tally reported problems — {res.summary}.")
-    if res and res.messages:
-        with st.expander("Tally messages"):
-            for m in res.messages[:200]:
-                st.write("• " + m)
+
+    BATCH = 250
+    try:
+        with st.status(f"Importing into Tally at {host}:{port}…", expanded=True) as status:
+            log("import.start", company=active.tally_name, host=host, port=port,
+                vouchers=len(vouchers), period=period)
+            pr = ping(host, port, timeout=5)
+            if not pr.reachable:
+                log("import.unreachable", level="error", host=host, port=port, error=pr.error)
+                status.update(label="Cannot reach Tally", state="error")
+                st.error(f"Tally not reachable at {host}:{port}. ({pr.error})")
+                return
+            if active.tally_name not in pr.companies:
+                log("import.company_not_open", level="error", company=active.tally_name,
+                    open=";".join(pr.companies))
+                status.update(label="Target company not open in Tally", state="error")
+                st.error(f"**{active.tally_name}** is not open in Tally (open there: "
+                         f"{', '.join(pr.companies) or 'none'}). Open it and retry.")
+                return
+
+            # idempotency: ask Tally which vouchers already exist for this month.
+            status.write("Checking Tally for already-imported vouchers…")
+            frm, to = _period_range(period)
+            present = existing_vouchers(host, port, active.tally_name, frm, to)
+            new = [v for v in vouchers if (v.vch_type, v.vch_number) not in present]
+            skipped = len(vouchers) - len(new)
+            log("import.idempotency", in_tally_month=len(present), skipped=skipped, new=len(new))
+            status.write(f"{skipped} already in Tally (skipped) · {len(new)} new to import")
+            if not new:
+                status.update(label="Nothing new — all already in Tally ✓",
+                              state="complete", expanded=False)
+                st.info(f"All {len(vouchers)} vouchers already exist in Tally for {period}. "
+                        "Nothing imported.")
+                record_exported(conn, active.company_id, vouchers, period)
+                return
+
+            if include_masters:
+                status.write("Creating missing masters…")
+                em = fetch_existing_masters(host, port, active.tally_name)
+                vt = collect_voucher_types(active, existing=em.voucher_types)
+                mk = collect_masters(new, active, existing_ledgers=em.ledgers,
+                                     existing_stock=em.stock_items, existing_units=em.units)
+                masters = (vt + "\n" + mk) if vt else mk
+                if masters.strip():
+                    mres = import_xml(build_envelope_str(active, [], masters), host, port)
+                    log("import.masters", ok=mres.ok, summary=mres.summary.replace(" ", ""))
+
+            # batched voucher import with a progress bar
+            bar = st.progress(0.0, text=f"Importing 0/{len(new)} vouchers…")
+            created = errors = 0
+            msgs: list[str] = []
+            done_vouchers: list = []
+            for i in range(0, len(new), BATCH):
+                chunk = new[i:i + BATCH]
+                res = import_xml(build_envelope_str(active, chunk, ""), host, port)
+                created += res.created
+                errors += res.errors + res.exceptions
+                msgs += res.messages
+                if res.errors + res.exceptions == 0:
+                    done_vouchers += chunk
+                done = min(i + BATCH, len(new))
+                bar.progress(done / len(new), text=f"Importing {done}/{len(new)} vouchers…")
+                log("import.batch", n=i // BATCH + 1, size=len(chunk),
+                    created=res.created, errors=res.errors + res.exceptions)
+            status.update(label="Import finished ✓" if errors == 0 else "Finished with errors",
+                          state="complete" if errors == 0 else "error", expanded=False)
+
+        if done_vouchers:
+            record_exported(conn, active.company_id, done_vouchers, period)
+        if errors == 0:
+            st.success(f"✓ Imported **{created}** vouchers into Tally "
+                       f"({skipped} already present, skipped).")
+        else:
+            st.error(f"Imported with **{errors}** error(s): created {created}, "
+                     f"skipped {skipped}. See messages + Logs.")
+        if msgs:
+            with st.expander(f"Tally messages ({len(msgs)})"):
+                for m in msgs[:300]:
+                    st.write("• " + m)
+        log("import.done", created=created, errors=errors, skipped=skipped)
+    except Exception as e:  # noqa: BLE001
+        log_exception("import.failed", e, company=active.tally_name)
+        st.error(f"Import failed: {e} (logged).")
 
 
 def voucher_type_setup(active, key):
@@ -376,9 +434,12 @@ def run_process(seed=False):
                 progress=lambda m: status.write(m),
             )
             status.update(label="Processing complete ✓", state="complete", expanded=False)
+        _flag_parse_errors(state["result"])
     except Exception as e:  # noqa: BLE001 — surface, don't kill the session
         state["result"] = None
-        st.error(f"Processing failed: {e}")
+        from core.log import log_exception
+        log_exception("process.failed", e, company=active.tally_name)
+        st.error(f"Processing failed: {e} (logged — see 🕘 History → Logs).")
 
 
 def run_aggregate(seed=False):
@@ -398,9 +459,20 @@ def run_aggregate(seed=False):
                 progress=lambda m: status.write(m),
             )
             status.update(label="Aggregation complete ✓", state="complete", expanded=False)
+        _flag_parse_errors(state["agg_result"])
     except Exception as e:  # noqa: BLE001
         state["agg_result"] = None
-        st.error(f"Aggregation failed: {e}")
+        from core.log import log_exception
+        log_exception("aggregate.failed", e, company=active.tally_name)
+        st.error(f"Aggregation failed: {e} (logged — see 🕘 History → Logs).")
+
+
+def _flag_parse_errors(result):
+    """Loud, non-fatal warning when a report couldn't be parsed (wrong file etc.)."""
+    errs = getattr(result, "parse_errors", None) or []
+    for rt, msg in errs:
+        st.error(f"⚠ **{rt}** report could not be parsed and was skipped — check you "
+                 f"uploaded the right file. ({msg})")
 
 
 (tab_co, tab_import, tab_manage, tab_custom, tab_recon, tab_agg,
@@ -950,6 +1022,23 @@ with tab_conn:
 # ============================ HISTORY =========================================
 with tab_hist:
     st.subheader("Export history & audit")
+
+    # ---- Application logs (every step: parse / build / import) ----
+    from core.log import tail as _log_tail, log_path as _log_path
+    with st.expander("🧾 Logs — every step, for flagging errors", expanded=False):
+        lines = _log_tail(400)
+        st.caption(f"Newest 400 lines · file: `{_log_path()}`")
+        if lines:
+            errs = [ln for ln in lines if " ERROR " in ln]
+            if errs:
+                st.error(f"{len(errs)} error line(s) in the recent log:")
+                st.code("\n".join(errs[-20:]), language="text")
+            st.code("\n".join(lines[-200:]), language="text")
+            st.download_button("⬇ Download full log", "\n".join(lines).encode(),
+                               file_name="jainco.log", mime="text/plain")
+        else:
+            st.caption("No logs yet.")
+
     if active:
         log = export_log(conn, active.company_id)
         if log:
