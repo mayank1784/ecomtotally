@@ -121,6 +121,57 @@ def parse_vouchers(text: str) -> set[tuple[str, str]]:
     return out
 
 
+def vouchers_detail_request(company: Optional[str], from_date: str, to_date: str) -> str:
+    """Like vouchers_request but also fetches MASTERID — the key needed to delete."""
+    scope = f"<SVCURRENTCOMPANY>{_esc(company)}</SVCURRENTCOMPANY>" if company else ""
+    return (
+        "<ENVELOPE>"
+        "<HEADER><VERSION>1</VERSION><TALLYREQUEST>Export</TALLYREQUEST>"
+        "<TYPE>Collection</TYPE><ID>VchDet</ID></HEADER>"
+        "<BODY><DESC><STATICVARIABLES>"
+        "<SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>"
+        f"{scope}<SVFROMDATE>{from_date}</SVFROMDATE><SVTODATE>{to_date}</SVTODATE>"
+        "</STATICVARIABLES><TDL><TDLMESSAGE>"
+        '<COLLECTION NAME="VchDet" ISMODIFY="No"><TYPE>Voucher</TYPE>'
+        "<FETCH>MASTERID, VOUCHERNUMBER, VOUCHERTYPENAME, DATE</FETCH>"
+        "</COLLECTION></TDLMESSAGE></TDL></DESC></BODY></ENVELOPE>"
+    )
+
+
+def parse_vouchers_detail(text: str) -> list[dict]:
+    """[{vtype, number, masterid, date}] from a detailed voucher export."""
+    tree = _tree(text)
+    out: list[dict] = []
+    for v in tree.iter("VOUCHER"):
+        num = (v.findtext("VOUCHERNUMBER") or "").strip()
+        vt = (v.findtext("VOUCHERTYPENAME") or v.get("VCHTYPE") or "").strip()
+        mid = (v.findtext("MASTERID") or "").strip()
+        if num and vt and mid:
+            out.append({"vtype": vt, "number": num, "masterid": mid,
+                        "date": (v.findtext("DATE") or "").strip()})
+    return out
+
+
+def delete_vouchers_xml(company: str, items: list[dict]) -> str:
+    """An import envelope that deletes the given vouchers by MASTERID."""
+    msgs = []
+    for it in items:
+        msgs.append(
+            f'   <TALLYMESSAGE xmlns:UDF="TallyUDF">'
+            f'<VOUCHER ACTION="Delete" VCHTYPE="{_esc(it["vtype"])}">'
+            f'<MASTERID>{_esc(str(it["masterid"]))}</MASTERID>'
+            f'<DATE>{_esc(str(it.get("date", "")))}</DATE>'
+            f'<VOUCHERNUMBER>{_esc(str(it["number"]))}</VOUCHERNUMBER>'
+            f"</VOUCHER></TALLYMESSAGE>")
+    return (
+        "<ENVELOPE><HEADER><TALLYREQUEST>Import Data</TALLYREQUEST></HEADER>"
+        "<BODY><IMPORTDATA><REQUESTDESC><REPORTNAME>Vouchers</REPORTNAME>"
+        f"<STATICVARIABLES><SVCURRENTCOMPANY>{_esc(company)}</SVCURRENTCOMPANY></STATICVARIABLES>"
+        "</REQUESTDESC><REQUESTDATA>\n" + "\n".join(msgs) +
+        "\n  </REQUESTDATA></IMPORTDATA></BODY></ENVELOPE>"
+    )
+
+
 def companies_request() -> str:
     return _collection_request("Company")   # global — not company-scoped
 
@@ -162,6 +213,7 @@ class ImportResult:
     ok: bool
     created: int = 0
     altered: int = 0
+    deleted: int = 0
     ignored: int = 0
     errors: int = 0
     exceptions: int = 0
@@ -171,6 +223,8 @@ class ImportResult:
     @property
     def summary(self) -> str:
         s = f"created {self.created}, altered {self.altered}"
+        if self.deleted:
+            s += f", deleted {self.deleted}"
         if self.ignored:
             s += f", ignored {self.ignored}"
         if self.errors or self.exceptions:
@@ -184,6 +238,7 @@ def parse_import_response(text: str) -> ImportResult:
     tree = _tree(text)
     created = _int(tree, "CREATED")
     altered = _int(tree, "ALTERED")
+    deleted = _int(tree, "DELETED")
     ignored = _int(tree, "IGNORED")
     errors = _int(tree, "ERRORS")
     exceptions = _int(tree, "EXCEPTIONS")
@@ -192,9 +247,10 @@ def parse_import_response(text: str) -> ImportResult:
         for el in tree.iter(tag):
             if el.text and el.text.strip():
                 messages.append(el.text.strip())
-    ok = (errors == 0 and exceptions == 0) and (created + altered > 0 or not messages)
-    return ImportResult(ok=ok, created=created, altered=altered, ignored=ignored,
-                        errors=errors, exceptions=exceptions, messages=messages, raw=text)
+    ok = (errors == 0 and exceptions == 0) and (created + altered + deleted > 0 or not messages)
+    return ImportResult(ok=ok, created=created, altered=altered, deleted=deleted,
+                        ignored=ignored, errors=errors, exceptions=exceptions,
+                        messages=messages, raw=text)
 
 
 # --------------------------------------------------------------------------
@@ -272,6 +328,27 @@ def existing_vouchers(host: str, port: int, company: str, from_date: str, to_dat
     already in Tally (idempotency against Tally itself, not just our export log)."""
     return parse_vouchers(_post(host, port, vouchers_request(company, from_date, to_date),
                                 timeout=timeout))
+
+
+def month_vouchers(host: str, port: int, company: str, from_date: str, to_date: str,
+                   vch_types: Optional[set] = None, timeout: float = 120.0) -> list[dict]:
+    """[{vtype, number, masterid, date}] booked in the range, optionally filtered
+    to ``vch_types`` (our eCom types) — the candidates for a 'clear month'."""
+    items = parse_vouchers_detail(_post(host, port,
+                                        vouchers_detail_request(company, from_date, to_date),
+                                        timeout=timeout))
+    if vch_types is not None:
+        items = [it for it in items if it["vtype"] in vch_types]
+    return items
+
+
+def delete_vouchers(host: str, port: int, company: str, items: list[dict],
+                    timeout: float = 120.0) -> ImportResult:
+    """Delete the given vouchers (by MASTERID) from ``company``."""
+    if not items:
+        return ImportResult(ok=True)
+    return parse_import_response(
+        _post(host, port, delete_vouchers_xml(company, items), timeout=timeout))
 
 
 def import_xml(xml: str, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT,

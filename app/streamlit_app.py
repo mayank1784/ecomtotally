@@ -189,6 +189,92 @@ def import_to_tally(active, vouchers, period, key, include_masters=True):
         st.error(f"Import failed: {e} (logged).")
 
 
+def get_cached_masters(active, force=False):
+    """Existing Tally masters for the active company, cached in session so the
+    Customize-Master panel doesn't refetch 500+ ledgers on every rerun."""
+    from core.tally.connector import fetch_existing_masters
+    key = f"{state['tally_host']}:{int(state['tally_port'])}:{active.tally_name}"
+    c = state.get("_masters_cache") or {}
+    if force or c.get("key") != key:
+        em = fetch_existing_masters(state["tally_host"], int(state["tally_port"]),
+                                    active.tally_name)
+        state["_masters_cache"] = {"key": key, "em": em}
+    return state["_masters_cache"]["em"]
+
+
+def create_master_in_tally(active, xml_block, label):
+    """Import one master TALLYMESSAGE block into Tally and refresh the cache."""
+    from core.tally.connector import import_xml
+    from core.log import log
+    res = import_xml(build_envelope_str(active, [], xml_block),
+                     state["tally_host"], int(state["tally_port"]))
+    log("master.create", label=label, ok=res.ok, summary=res.summary.replace(" ", ""))
+    if res.ok:
+        st.success(f"Created **{label}** in Tally.")
+        get_cached_masters(active, force=True)
+    else:
+        st.error(f"Could not create {label}: {res.summary}")
+
+
+def masters_status_panel(active):
+    """Connected only: show each configured ledger / voucher type / unit against
+    Tally's actual masters, with a one-click Create for any that are missing."""
+    from core.tally.masters import ledger_xml, unit_xml, vouchertype_xml, _voucher_type_parents
+    with st.container(border=True):
+        h = st.columns([3, 1])
+        h[0].markdown("**Masters in Tally** — defaults shown; ✅ exists, ⚠️ missing")
+        em = (state.get("_masters_cache") or {}).get("em")
+        if h[1].button("🔄 Sync from Tally", key="sync_masters"):
+            get_cached_masters(active, force=True)
+            st.rerun()
+        if not em:
+            st.caption("Click **Sync from Tally** to check which masters already exist.")
+            return
+        led = {x.lower() for x in em.ledgers}
+        vts = {x.lower() for x in em.voucher_types}
+        units = {x.lower() for x in em.units}
+
+        def row(name, exists, make, kind):
+            c = st.columns([4, 1])
+            c[0].markdown(f"{'✅' if exists else '⚠️'} `{name}`")
+            if not exists and c[1].button("Create", key=f"mk_{kind}_{name}"):
+                make()
+
+        st.markdown("*Ledgers*")
+        ledgers = [
+            (active.party.amazon, "Sundry Debtors", {}),
+            (active.party.meesho, "Sundry Debtors", {}),
+            (active.party.flipkart, "Sundry Debtors", {}),
+            (active.sales_ledgers.local, "Sales Accounts", dict(gst_applicable=True, affects_stock=True)),
+            (active.sales_ledgers.interstate, "Sales Accounts", dict(gst_applicable=True, affects_stock=True)),
+            (active.tax_ledgers.cgst, "Duties & Taxes", {}),
+            (active.tax_ledgers.sgst, "Duties & Taxes", {}),
+            (active.tax_ledgers.igst, "Duties & Taxes", {}),
+            (active.roundoff_ledger, "Indirect Expenses", {}),
+        ]
+        for name, parent, kw in ledgers:
+            block = ('   <TALLYMESSAGE xmlns:UDF="TallyUDF">\n'
+                     + ledger_xml(name, parent, **kw) + "\n   </TALLYMESSAGE>")
+            row(name, name.lower() in led,
+                (lambda n=name, b=block: create_master_in_tally(active, b, f"ledger {n}")),
+                "led")
+
+        st.markdown("*Voucher types*")
+        for name, parent in _voucher_type_parents(active):
+            block = ('   <TALLYMESSAGE xmlns:UDF="TallyUDF">\n'
+                     + vouchertype_xml(name, parent) + "\n   </TALLYMESSAGE>")
+            row(name, name.lower() in vts,
+                (lambda n=name, b=block: create_master_in_tally(active, b, f"voucher type {n}")),
+                "vt")
+
+        st.markdown("*Unit*")
+        ublock = ('   <TALLYMESSAGE xmlns:UDF="TallyUDF">\n'
+                  + unit_xml(active) + "\n   </TALLYMESSAGE>")
+        row(active.unit_name, active.unit_name.lower() in units,
+            (lambda b=ublock: create_master_in_tally(active, b, f"unit {active.unit_name}")),
+            "unit")
+
+
 def voucher_type_setup(active, key):
     """Create the configured voucher types in Tally — by download (import once)
     or, when connected, directly (creating only the missing ones)."""
@@ -344,6 +430,7 @@ def ss():
     s.setdefault("tally_port", 9000)
     s.setdefault("tally_scan", None)          # last LAN scan result
     s.setdefault("tally_companies", [])       # companies reported by connected Tally
+    s.setdefault("_masters_cache", None)      # {key, em} cached existing masters
     return s
 
 
@@ -411,7 +498,20 @@ with st.sidebar:
         except Exception:  # noqa: BLE001
             pass
 
-    st.text_input("Period (YYYY-MM)", key="period")
+    # Period picker (year + month) — no free-typing, so the YYYY-MM is always valid.
+    import datetime as _dt
+    _m = re.match(r"(\d{4})-(\d{1,2})", state.get("period") or "")
+    cur_y = int(_m.group(1)) if _m else _dt.date.today().year
+    cur_m = int(_m.group(2)) if _m else _dt.date.today().month
+    years = list(range(2023, _dt.date.today().year + 2))
+    _MONTHS = ["01 Jan", "02 Feb", "03 Mar", "04 Apr", "05 May", "06 Jun",
+               "07 Jul", "08 Aug", "09 Sep", "10 Oct", "11 Nov", "12 Dec"]
+    st.markdown("**Period**")
+    pc = st.columns(2)
+    yy = pc[0].selectbox("Year", years, index=years.index(cur_y) if cur_y in years else len(years) - 2,
+                         key="period_year")
+    mm = pc[1].selectbox("Month", _MONTHS, index=cur_m - 1, key="period_month")
+    state["period"] = f"{yy}-{mm[:2]}"
     st.divider()
     st.caption(f"DB: `{default_db_path()}`")
 
@@ -484,75 +584,87 @@ def _flag_parse_errors(result):
 
 # ============================ TALLY COMPANY ===================================
 with tab_co:
-    st.subheader("Companies — one per GSTIN")
-    st.caption("Switch the active company in the sidebar. Edit a company's "
-               "ledgers, voucher types & policies in **Customize Master**.")
-    for c in companies:
-        with st.container(border=True):
-            a, b, d = st.columns([5, 1, 1])
-            a.markdown(f"**{c.tally_name}**  \nGSTIN `{c.gstin or '(blank = all)'}` · "
-                       f"home state **{c.home_state or '—'}** · stock name = "
-                       f"`{c.stock_name_strategy}` · voucher types: "
-                       f"`{c.voucher_types.sales}`, `{c.voucher_types.credit_note}`…")
-            if b.button("Duplicate", key=f"dup_{c.company_id}"):
-                state["_dup_from"] = c.company_id
-                st.rerun()
-            confirm = d.checkbox("confirm", key=f"delc_{c.company_id}")
-            if d.button("Delete", key=f"del_{c.company_id}", disabled=not confirm):
-                delete_company(conn, c.company_id)
-                st.rerun()
-
-    # ---- duplicate an existing company's full config to a new GSTIN ----
-    if state.get("_dup_from"):
-        src = get_company(conn, state["_dup_from"])
-        if src:
-            st.markdown(f"##### Duplicate **{src.tally_name}** → new company")
-            with st.form("dup_company"):
-                col = st.columns(2)
-                ncid = col[0].text_input("New company id (slug)")
-                ngstin = col[1].text_input("New GSTIN")
-                ntname = st.text_input("New Tally company name", src.tally_name)
-                cc = st.columns(2)
-                do = cc[0].form_submit_button("Create duplicate", type="primary")
-                cancel = cc[1].form_submit_button("Cancel")
-                if cancel:
-                    state["_dup_from"] = None
+    st.subheader("Companies")
+    if CONNECTED:
+        # Connected: show ONLY the companies open in Tally (not seeded/app defaults).
+        st.caption("Companies open in the connected Tally. Pick the active one in "
+                   "the sidebar; set its GSTIN there if prompted. Edit ledgers / "
+                   "voucher types / policies in **Customize Master**.")
+        by_name = {c.tally_name.lower(): c for c in companies}
+        for name in (state.get("tally_companies") or []):
+            match = by_name.get(name.lower())
+            with st.container(border=True):
+                gst = (match.gstin if match and match.gstin else "— not linked (select it in the sidebar)")
+                home = (match.home_state if match else "") or "—"
+                st.markdown(f"**{name}**  \nGSTIN `{gst}` · home state **{home}**")
+    else:
+        st.caption("Switch the active company in the sidebar. Edit a company's "
+                   "ledgers, voucher types & policies in **Customize Master**.")
+        for c in companies:
+            with st.container(border=True):
+                a, b, d = st.columns([5, 1, 1])
+                a.markdown(f"**{c.tally_name}**  \nGSTIN `{c.gstin or '(blank = all)'}` · "
+                           f"home state **{c.home_state or '—'}** · stock name = "
+                           f"`{c.stock_name_strategy}` · voucher types: "
+                           f"`{c.voucher_types.sales}`, `{c.voucher_types.credit_note}`…")
+                if b.button("Duplicate", key=f"dup_{c.company_id}"):
+                    state["_dup_from"] = c.company_id
                     st.rerun()
-                if do:
-                    import dataclasses as dc
-                    if not ncid.strip() or get_company(conn, ncid.strip()):
-                        st.error("Enter a unique company id (slug).")
-                    elif not valid_gstin(ngstin):
-                        st.error("GSTIN must be 15 characters (or blank).")
-                    else:
-                        nc = dc.replace(src, company_id=ncid.strip(),
-                                        gstin=ngstin.strip(), tally_name=ntname.strip())
-                        save_company(conn, nc)
-                        state["_dup_from"] = None
-                        st.success(f"Created {ntname} (copied all settings).")
-                        st.rerun()
+                confirm = d.checkbox("confirm", key=f"delc_{c.company_id}")
+                if d.button("Delete", key=f"del_{c.company_id}", disabled=not confirm):
+                    delete_company(conn, c.company_id)
+                    st.rerun()
 
-    st.markdown("##### Add a new company")
-    with st.form("add_company"):
-        col = st.columns(3)
-        cid = col[0].text_input("Company id (slug)", placeholder="jain_delhi")
-        tname = col[1].text_input("Tally company name", placeholder="Jain Enterprises")
-        gstin = col[2].text_input("GSTIN (blank = all)", placeholder="07AZYPK0127D1ZE")
-        st.caption("Ledger names, voucher types & policies start from sensible "
-                   "defaults — tune them per company in **Customize Master** after adding.")
-        if st.form_submit_button("Add company", type="primary"):
-            if not cid.strip() or not tname.strip():
-                st.error("Company id and Tally name are required.")
-            elif get_company(conn, cid.strip()):
-                st.error(f"Company id '{cid.strip()}' already exists — pick another slug, "
-                         "or edit it via the sidebar + Customize Master.")
-            elif not valid_gstin(gstin):
-                st.error("GSTIN must be 15 characters (or blank for all GSTINs).")
-            else:
-                save_company(conn, Company(company_id=cid.strip(), tally_name=tname.strip(),
-                                           gstin=gstin.strip()))
-                st.success(f"Added {tname}.")
-                st.rerun()
+        # ---- duplicate an existing company's full config to a new GSTIN ----
+        if state.get("_dup_from"):
+            src = get_company(conn, state["_dup_from"])
+            if src:
+                st.markdown(f"##### Duplicate **{src.tally_name}** → new company")
+                with st.form("dup_company"):
+                    col = st.columns(2)
+                    ncid = col[0].text_input("New company id (slug)")
+                    ngstin = col[1].text_input("New GSTIN")
+                    ntname = st.text_input("New Tally company name", src.tally_name)
+                    cc = st.columns(2)
+                    do = cc[0].form_submit_button("Create duplicate", type="primary")
+                    cancel = cc[1].form_submit_button("Cancel")
+                    if cancel:
+                        state["_dup_from"] = None
+                        st.rerun()
+                    if do:
+                        if not ncid.strip() or get_company(conn, ncid.strip()):
+                            st.error("Enter a unique company id (slug).")
+                        elif not valid_gstin(ngstin):
+                            st.error("GSTIN must be 15 characters (or blank).")
+                        else:
+                            nc = dc.replace(src, company_id=ncid.strip(),
+                                            gstin=ngstin.strip(), tally_name=ntname.strip())
+                            save_company(conn, nc)
+                            state["_dup_from"] = None
+                            st.success(f"Created {ntname} (copied all settings).")
+                            st.rerun()
+
+        st.markdown("##### Add a new company")
+        with st.form("add_company"):
+            col = st.columns(3)
+            cid = col[0].text_input("Company id (slug)", placeholder="jain_delhi")
+            tname = col[1].text_input("Tally company name", placeholder="Jain Enterprises")
+            gstin = col[2].text_input("GSTIN (blank = all)", placeholder="07AZYPK0127D1ZE")
+            st.caption("Ledger names, voucher types & policies start from sensible "
+                       "defaults — tune them per company in **Customize Master** after adding.")
+            if st.form_submit_button("Add company", type="primary"):
+                if not cid.strip() or not tname.strip():
+                    st.error("Company id and Tally name are required.")
+                elif get_company(conn, cid.strip()):
+                    st.error(f"Company id '{cid.strip()}' already exists — pick another slug, "
+                             "or edit it via the sidebar + Customize Master.")
+                elif not valid_gstin(gstin):
+                    st.error("GSTIN must be 15 characters (or blank for all GSTINs).")
+                else:
+                    save_company(conn, Company(company_id=cid.strip(), tally_name=tname.strip(),
+                                               gstin=gstin.strip()))
+                    st.success(f"Added {tname}.")
+                    st.rerun()
 
 # ============================ IMPORT DATA =====================================
 with tab_import:
@@ -680,6 +792,10 @@ with tab_custom:
     if not active:
         st.info("Select a company.")
     else:
+        # Connected: show each configured master against Tally, with Create buttons
+        # (must sit OUTSIDE the form below — forms only allow their submit button).
+        if CONNECTED:
+            masters_status_panel(active)
         with st.form("customize"):
             st.markdown("**Party ledgers**")
             p = st.columns(3)
@@ -1038,6 +1154,58 @@ with tab_hist:
                                file_name="jainco.log", mime="text/plain")
         else:
             st.caption("No logs yet.")
+
+    # ---- Clear a month's eCom vouchers IN TALLY (connected; for tool-switch) ----
+    if CONNECTED and active:
+        with st.expander("🧹 Clear a month in Tally (delete this app's voucher types)"):
+            st.caption("Deletes **eCom Sales / Return / Credit Note / Debit Note** "
+                       "vouchers for the selected month from Tally — use before "
+                       "re-importing if a month was booked by another tool. Other "
+                       "voucher types are never touched. This is irreversible; keep a "
+                       "Tally backup.")
+            st.markdown(f"Target: **{active.tally_name}** · month **{state['period']}** · "
+                        f"Tally `{state['tally_host']}:{int(state['tally_port'])}`")
+            vtset = {active.voucher_types.sales, active.voucher_types.ret,
+                     active.voucher_types.credit_note, active.voucher_types.debit_note}
+            cA, cB = st.columns(2)
+            if cA.button("🔍 Count in Tally", key="clr_count"):
+                from core.tally.connector import month_vouchers
+                from core.log import log
+                frm, to = _period_range(state["period"])
+                items = month_vouchers(state["tally_host"], int(state["tally_port"]),
+                                       active.tally_name, frm, to, vch_types=vtset)
+                state["_clear_items"] = items
+                log("clear.count", company=active.tally_name, period=state["period"], found=len(items))
+            items = state.get("_clear_items")
+            if items is not None:
+                from collections import Counter as _Ctr
+                st.write(f"Found **{len(items)}** eCom vouchers in {state['period']}: "
+                         + ", ".join(f"{t}={n}" for t, n in _Ctr(i['vtype'] for i in items).items()) or "—")
+                confirm = st.checkbox(f"Yes, permanently delete these {len(items)} vouchers from Tally",
+                                      key="clr_confirm")
+                if cB.button("🗑 Delete from Tally", type="primary",
+                             disabled=not (items and confirm), key="clr_do"):
+                    from core.tally.connector import delete_vouchers
+                    from core.log import log, log_exception
+                    try:
+                        bar = st.progress(0.0, text="Deleting…")
+                        BATCH, deleted, errs = 200, 0, 0
+                        for i in range(0, len(items), BATCH):
+                            chunk = items[i:i + BATCH]
+                            res = delete_vouchers(state["tally_host"], int(state["tally_port"]),
+                                                  active.tally_name, chunk)
+                            deleted += res.deleted or res.altered
+                            errs += res.errors + res.exceptions
+                            bar.progress(min(i + BATCH, len(items)) / len(items),
+                                         text=f"Deleting {min(i+BATCH,len(items))}/{len(items)}…")
+                            log("clear.batch", n=i // BATCH + 1, deleted=res.deleted, errors=res.errors)
+                        state["_clear_items"] = None
+                        log("clear.done", deleted=deleted, errors=errs)
+                        (st.success(f"✓ Deleted {deleted} vouchers from Tally.") if errs == 0
+                         else st.error(f"Deleted {deleted} with {errs} error(s) — see Logs."))
+                    except Exception as e:  # noqa: BLE001
+                        log_exception("clear.failed", e, company=active.tally_name)
+                        st.error(f"Delete failed: {e} (logged).")
 
     if active:
         log = export_log(conn, active.company_id)

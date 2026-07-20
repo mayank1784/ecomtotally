@@ -60,6 +60,29 @@ def test_parse_vouchers_and_request_scoped():
     assert ("eCom Sales", "FLP-19-2606") in got and ("eCom Return", "MI-2606-1/C") in got
 
 
+def test_parse_vouchers_detail_and_delete_xml():
+    xml = ("<ENVELOPE>"
+           "<VOUCHER><MASTERID>36509</MASTERID><VOUCHERNUMBER>AMZ-17-2606</VOUCHERNUMBER>"
+           "<VOUCHERTYPENAME>eCom Sales</VOUCHERTYPENAME><DATE>20260630</DATE></VOUCHER>"
+           "<VOUCHER><VOUCHERNUMBER>no-id</VOUCHERNUMBER>"
+           "<VOUCHERTYPENAME>eCom Sales</VOUCHERTYPENAME></VOUCHER></ENVELOPE>")
+    det = tc.parse_vouchers_detail(xml)
+    assert len(det) == 1 and det[0]["masterid"] == "36509" and det[0]["number"] == "AMZ-17-2606"
+    dxml = tc.delete_vouchers_xml("Jain & Co", det)
+    assert '<VOUCHER ACTION="Delete" VCHTYPE="eCom Sales">' in dxml
+    assert "<MASTERID>36509</MASTERID>" in dxml
+    assert "<SVCURRENTCOMPANY>Jain &amp; Co</SVCURRENTCOMPANY>" in dxml
+    assert "<TALLYREQUEST>Import Data</TALLYREQUEST>" in dxml
+
+
+def test_parse_import_counts_deleted():
+    xml = ("<ENVELOPE><BODY><DATA><IMPORTRESULT>"
+           "<CREATED>0</CREATED><ALTERED>0</ALTERED><DELETED>3</DELETED>"
+           "<ERRORS>0</ERRORS><EXCEPTIONS>0</EXCEPTIONS></IMPORTRESULT></DATA></BODY></ENVELOPE>")
+    r = tc.parse_import_response(xml)
+    assert r.ok and r.deleted == 3 and "deleted 3" in r.summary
+
+
 def test_parse_import_success():
     xml = ("<ENVELOPE><HEADER><STATUS>1</STATUS></HEADER><BODY><DATA><IMPORTRESULT>"
            "<CREATED>105</CREATED><ALTERED>0</ALTERED><IGNORED>0</IGNORED>"

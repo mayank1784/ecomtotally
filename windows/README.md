@@ -5,19 +5,53 @@ anywhere. There are two ways to install it; **Option A is recommended.**
 
 ## What the app does
 
-Converts monthly Amazon / Meesho / Flipkart reports into Tally Prime import XML,
-per GSTIN. Two modes:
+Converts monthly Amazon / Meesho / Flipkart reports into Tally Prime vouchers,
+per GSTIN. When it launches it asks how you want to work:
 
-- **Per-invoice** (Import Data → Manage Data → Generate XML): one Tally voucher
-  per marketplace order.
+- **🔌 Connect to Tally** — talks to a running Tally over its HTTP server. It
+  lists your open companies, checks which masters (ledgers / voucher types /
+  units) already exist, and imports vouchers **directly with one click** (or you
+  can still download the XML). If Tally is on another PC on the same Wi-Fi, use
+  **Scan Wi-Fi for Tally** to find it.
+- **📥 Work offline** — the classic flow: enter company details yourself and
+  **download** the import XML to load into Tally manually.
+
+Two ways to build the vouchers, in either mode:
+
+- **Per-invoice** (Import Data → Manage Data → Generate XML): one voucher per
+  marketplace order.
 - **Aggregated state-wise** (🧮 tab): one voucher per **platform + state** for the
   month — every HSN's sales, returns and Flipkart cashback netted into a single
-  stock line — and a **reconciliation** against each platform's own (state, rate)
-  aggregate report (download the sample templates from that tab). Flipkart
-  cashback is folded into the net.
+  stock line — plus a **reconciliation** against each platform's own (state, rate)
+  aggregate report (download the sample templates from that tab).
 
-Companies (one per GSTIN) are managed in the **Tally Company** tab and switched
-from the sidebar; processing shows live progress.
+Companies are managed in **Tally Company** and switched from the sidebar; the
+period is a Year/Month picker. Processing and imports show live progress.
+
+### Connecting to Tally (one-time in Tally)
+
+Enable Tally's HTTP server: **Gateway of Tally → F1 Help → Settings →
+Connectivity → "TallyPrime acts as Server", Port 9000**. Open the company you
+want to import into (its name must match the one you pick in the app). Then in
+the app's start screen or **🔌 Tally Connect** tab, enter `localhost:9000` (or
+the Tally PC's IP) and **Test connection**.
+
+When connected the app also:
+
+- **Skips vouchers already in Tally** for that month (queries Tally first), so
+  re-importing never duplicates.
+- **Creates only the masters that are missing** (voucher types, ledgers, stock
+  items, units); the **Customize Master** tab shows ✅/⚠️ per master with a
+  one-click **Create** for anything absent.
+- Offers **History → 🧹 Clear a month in Tally** to delete this app's eCom
+  vouchers for a month (e.g. if that month was booked by another tool before you
+  switched) — irreversible, so keep a Tally backup.
+
+### Logs
+
+Every step (parse / build / import) is written to a rotating log next to the
+database; view or download it under **History → 🧾 Logs**. A wrong file dropped
+into the wrong slot is flagged and skipped rather than crashing the run.
 
 ---
 
