@@ -120,6 +120,53 @@ def stockitem_xml(name: str, windows: list[Window], company: Company) -> str:
 
 # ---- collection from a voucher batch ---------------------------------------
 
+# ---- voucher types ----------------------------------------------------------
+
+def _voucher_type_parents(company: Company) -> list[tuple[str, str]]:
+    """Each configured voucher-type name -> the built-in Tally class it derives
+    from. A sales return and a cashback credit are both Credit Note class; the
+    cashback debit is Debit Note class."""
+    vt = company.voucher_types
+    return [
+        (vt.sales, "Sales"),
+        (vt.ret, "Credit Note"),
+        (vt.credit_note, "Credit Note"),
+        (vt.debit_note, "Debit Note"),
+    ]
+
+
+def vouchertype_xml(name: str, parent: str, numbering: str = "Manual") -> str:
+    """A VOUCHERTYPE master. Numbering is Manual so Tally honours the
+    VOUCHERNUMBER we assign (Automatic would renumber and could collide)."""
+    return "\n".join([
+        f'    <VOUCHERTYPE NAME="{esc(name)}" ACTION="Create">',
+        f"     <PARENT>{esc(parent)}</PARENT>",
+        f"     <NUMBERINGMETHOD>{esc(numbering)}</NUMBERINGMETHOD>",
+        "     <ISACTIVE>Yes</ISACTIVE>",
+        '     <LANGUAGENAME.LIST><NAME.LIST TYPE="String">'
+        f"<NAME>{esc(name)}</NAME></NAME.LIST><LANGUAGEID> 1033</LANGUAGEID></LANGUAGENAME.LIST>",
+        "    </VOUCHERTYPE>",
+    ])
+
+
+def collect_voucher_types(company: Company, existing: Optional[set] = None) -> str:
+    """TALLYMESSAGE-wrapped VOUCHERTYPE masters for the company's types. Names in
+    ``existing`` (already present in Tally, e.g. from the connector) are skipped —
+    the 'create only missing' path. Returns '' when there is nothing to create."""
+    existing = existing or set()
+    seen: set = set()
+    blocks: list[str] = []
+    for name, parent in _voucher_type_parents(company):
+        if name in seen or name in existing:
+            continue
+        seen.add(name)
+        blocks.append(vouchertype_xml(name, parent))
+    if not blocks:
+        return ""
+    return "\n".join(['   <TALLYMESSAGE xmlns:UDF="TallyUDF">', *blocks,
+                      "   </TALLYMESSAGE>"])
+
+
 def collect_masters(
     vouchers: Iterable[Voucher],
     company: Company,

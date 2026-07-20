@@ -75,6 +75,27 @@ def get_conn():
     return conn
 
 
+def voucher_type_setup(active, key):
+    """One-time-per-company download that creates the configured voucher types in
+    Tally (Manual numbering). Import it before the vouchers."""
+    import io
+    from core.tally.masters import collect_voucher_types
+    xml = collect_voucher_types(active)
+    with st.container(border=True):
+        st.markdown("**First-time setup — voucher types**")
+        st.caption("Creates the voucher types "
+                   f"(`{active.voucher_types.sales}`, `{active.voucher_types.ret}`, "
+                   f"`{active.voucher_types.credit_note}`, `{active.voucher_types.debit_note}`) "
+                   "in Tally with Manual numbering. Import this **once per company** "
+                   "before importing vouchers. (Feature 3 will create only the missing "
+                   "ones automatically.)")
+        buf = io.StringIO()
+        write_envelope(buf, active, [], xml)
+        fname = f"{active.tally_name.replace(' ', '_')}_voucher_types.xml"
+        st.download_button("⬇ Download voucher-type setup XML", buf.getvalue().encode(),
+                           file_name=fname, mime="application/xml", key=key)
+
+
 def valid_gstin(g: str) -> bool:
     """Blank (all-GSTINs) or a 15-char alphanumeric GSTIN starting with a 2-digit
     state code."""
@@ -638,6 +659,7 @@ with tab_agg:
 
             # ---- download ----
             st.divider()
+            voucher_type_setup(active, key="vt_setup_agg")
             block_recon = bool(state["aggregate_uploads"]) and bool(ar.recon_mismatches)
             override = st.checkbox("Override — generate despite discrepancies / item issues",
                                    value=not (ar.blocked or block_recon), key="agg_override")
@@ -661,6 +683,9 @@ with tab_agg:
 # ============================ GENERATE ========================================
 with tab_gen:
     st.subheader("Generate combined Tally XML")
+    if active:
+        voucher_type_setup(active, key="vt_setup_gen")
+        st.divider()
     r = state["result"]
     if not r or not active:
         st.info("Process files first.")
