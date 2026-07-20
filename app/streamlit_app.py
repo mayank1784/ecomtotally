@@ -75,25 +75,88 @@ def get_conn():
     return conn
 
 
-def voucher_type_setup(active, key):
-    """One-time-per-company download that creates the configured voucher types in
-    Tally (Manual numbering). Import it before the vouchers."""
+def build_envelope_str(active, vouchers, masters_xml) -> str:
     import io
+    buf = io.StringIO()
+    write_envelope(buf, active, vouchers, masters_xml)
+    return buf.getvalue()
+
+
+def import_to_tally(active, vouchers, masters_xml, period, key):
+    """One-click direct import into a running Tally: guard the open company, POST
+    the envelope, show Tally's result, and record the export on success."""
+    host, port = state["tally_host"], int(state["tally_port"])
+    if not st.button(f"📤 Import directly into Tally ({host}:{port})", key=key,
+                     disabled=not vouchers):
+        return
+    from core.tally.connector import ping, import_xml
+    res = None
+    with st.status(f"Connecting to Tally at {host}:{port}…", expanded=True) as status:
+        pr = ping(host, port, timeout=5)
+        if not pr.reachable:
+            status.update(label="Cannot reach Tally", state="error")
+            st.error(f"Tally not reachable at {host}:{port}. Enable its HTTP server "
+                     f"and set the address in **🔌 Tally Connect**. ({pr.error})")
+            return
+        status.write(f"Connected. Open companies: {', '.join(pr.companies) or '—'}")
+        if active.tally_name not in pr.companies:
+            status.update(label="Target company not open in Tally", state="error")
+            st.error(f"**{active.tally_name}** is not open in Tally (open there: "
+                     f"{', '.join(pr.companies) or 'none'}). Open the matching company "
+                     "in Tally and retry — importing into the wrong company is blocked.")
+            return
+        status.write(f"Importing {len(vouchers)} vouchers…")
+        mx = masters_xml() if callable(masters_xml) else masters_xml   # build masters lazily
+        res = import_xml(build_envelope_str(active, vouchers, mx), host, port)
+        status.update(label="Import finished ✓" if res.ok else "Tally reported problems",
+                      state="complete" if res.ok else "error", expanded=False)
+    if res and res.ok:
+        record_exported(conn, active.company_id, vouchers, period)
+        st.success(f"✓ Imported into Tally — {res.summary}. Recorded in export log.")
+    elif res:
+        st.error(f"Tally reported problems — {res.summary}.")
+    if res and res.messages:
+        with st.expander("Tally messages"):
+            for m in res.messages[:200]:
+                st.write("• " + m)
+
+
+def voucher_type_setup(active, key):
+    """Create the configured voucher types in Tally — by download (import once)
+    or, when connected, directly (creating only the missing ones)."""
     from core.tally.masters import collect_voucher_types
-    xml = collect_voucher_types(active)
     with st.container(border=True):
         st.markdown("**First-time setup — voucher types**")
         st.caption("Creates the voucher types "
                    f"(`{active.voucher_types.sales}`, `{active.voucher_types.ret}`, "
                    f"`{active.voucher_types.credit_note}`, `{active.voucher_types.debit_note}`) "
-                   "in Tally with Manual numbering. Import this **once per company** "
-                   "before importing vouchers. (Feature 3 will create only the missing "
-                   "ones automatically.)")
-        buf = io.StringIO()
-        write_envelope(buf, active, [], xml)
-        fname = f"{active.tally_name.replace(' ', '_')}_voucher_types.xml"
-        st.download_button("⬇ Download voucher-type setup XML", buf.getvalue().encode(),
-                           file_name=fname, mime="application/xml", key=key)
+                   "in Tally with Manual numbering. Do this **once per company** before "
+                   "importing vouchers.")
+        c1, c2 = st.columns(2)
+        with c1:
+            xml = collect_voucher_types(active)
+            st.download_button("⬇ Download setup XML",
+                               build_envelope_str(active, [], xml).encode(),
+                               file_name=f"{active.tally_name.replace(' ', '_')}_voucher_types.xml",
+                               mime="application/xml", key=key)
+        with c2:
+            host, port = state["tally_host"], int(state["tally_port"])
+            if st.button("⚡ Create missing types in Tally", key=key + "_direct"):
+                from core.tally.connector import ping, existing_voucher_types, import_xml
+                pr = ping(host, port, timeout=5)
+                if not pr.reachable:
+                    st.error(f"Tally not reachable at {host}:{port} — see 🔌 Tally Connect.")
+                elif active.tally_name not in pr.companies:
+                    st.error(f"Open **{active.tally_name}** in Tally first.")
+                else:
+                    existing = existing_voucher_types(host, port)
+                    missing = collect_voucher_types(active, existing=existing)
+                    if not missing:
+                        st.success("All voucher types already exist in Tally. ✓")
+                    else:
+                        res = import_xml(build_envelope_str(active, [], missing), host, port)
+                        st.success(f"✓ Created missing voucher types — {res.summary}.") if res.ok \
+                            else st.error(f"Tally reported problems — {res.summary}.")
 
 
 def valid_gstin(g: str) -> bool:
@@ -135,6 +198,9 @@ def ss():
     s.setdefault("agg_result", None)      # aggregated (state-wise) run
     s.setdefault("aggregate_uploads", {}) # channel -> {path, name, file_id} of the aggregate report
     s.setdefault("period", PERIOD_DEFAULT)
+    s.setdefault("tally_host", "localhost")   # Feature 3: direct Tally connection
+    s.setdefault("tally_port", 9000)
+    s.setdefault("tally_scan", None)          # last LAN scan result
     return s
 
 
@@ -221,10 +287,11 @@ def run_aggregate(seed=False):
         st.error(f"Aggregation failed: {e}")
 
 
-tab_co, tab_import, tab_manage, tab_custom, tab_recon, tab_agg, tab_gen, tab_hist = st.tabs(
+(tab_co, tab_import, tab_manage, tab_custom, tab_recon, tab_agg,
+ tab_gen, tab_conn, tab_hist) = st.tabs(
     ["🏢 Tally Company", "📥 Import Data", "🛠 Manage Data",
      "⚙️ Customize Master", "✅ Reconciliation", "🧮 Aggregated (state-wise)",
-     "📤 Generate XML", "🕘 History"]
+     "📤 Generate XML", "🔌 Tally Connect", "🕘 History"]
 )
 
 # ============================ TALLY COMPANY ===================================
@@ -679,6 +746,11 @@ with tab_agg:
                     st.download_button("⬇ Download " + fname, f, file_name=fname,
                                        mime="application/xml")
                 st.success(f"Generated {len(ar.vouchers)} aggregated vouchers → recorded in export log.")
+            # Or push straight into a running Tally (see 🔌 Tally Connect).
+            if can:
+                import_to_tally(active, ar.vouchers,
+                                lambda: collect_masters(ar.vouchers, active),
+                                state["period"], key="imp_agg")
 
 # ============================ GENERATE ========================================
 with tab_gen:
@@ -709,6 +781,58 @@ with tab_gen:
             with open(out_path, "rb") as f:
                 st.download_button("⬇ Download " + fname, f, file_name=fname, mime="application/xml")
             st.success(f"Generated {len(vouchers)} vouchers → recorded in export log.")
+        # Or push straight into a running Tally (see 🔌 Tally Connect).
+        if can:
+            import_to_tally(active, vouchers,
+                            (lambda: collect_masters(vouchers, active)) if include_masters else "",
+                            state["period"], key="imp_gen")
+
+# ============================ TALLY CONNECT ===================================
+with tab_conn:
+    st.subheader("Tally Connect — import straight into a running Tally")
+    st.caption("Enable Tally's HTTP server once: **Gateway of Tally → F1 Help → "
+               "Settings → Connectivity → 'TallyPrime acts as Server', port 9000**. "
+               "Then set the address below — `localhost` if Tally is on this PC, or "
+               "the Tally machine's IP if it's another device on your Wi-Fi.")
+    from core.tally.discover import local_ip
+    st.info(f"This machine (base system) IP: **{local_ip()}**  ·  "
+            f"current target: **{state['tally_host']}:{int(state['tally_port'])}**")
+
+    cc = st.columns([3, 1, 2])
+    state["tally_host"] = cc[0].text_input("Tally host / IP", state["tally_host"])
+    state["tally_port"] = int(cc[1].number_input("Port", value=int(state["tally_port"]),
+                                                 step=1, min_value=1, max_value=65535))
+    if cc[2].button("🔌 Test connection", type="primary"):
+        from core.tally.connector import ping
+        pr = ping(state["tally_host"], int(state["tally_port"]), timeout=5)
+        if pr.reachable:
+            st.success(f"Connected to Tally at {state['tally_host']}:{int(state['tally_port'])}.")
+            st.write("Open companies: " + (", ".join(pr.companies) or "—"))
+            if active and active.tally_name not in pr.companies:
+                st.warning(f"Active company **{active.tally_name}** is not open in Tally — "
+                           "open it there before importing.")
+        else:
+            st.error(f"Not reachable: {pr.error}")
+
+    st.divider()
+    st.markdown("##### Find Tally on the network")
+    st.caption("Scan this Wi-Fi/LAN for a device running Tally's HTTP server — handy "
+               "when Tally is on another PC. Scans your `/24` subnet on the port above.")
+    if st.button("📡 Scan network for Tally"):
+        from core.tally.discover import scan
+        with st.spinner("Scanning the local subnet (a few seconds)…"):
+            state["tally_scan"] = scan(port=int(state["tally_port"]))
+    res = state["tally_scan"]
+    if res:
+        st.caption(f"Scanned {res.scanned} hosts on {res.base_ip}/24 — found "
+                   f"**{len(res.hosts)}** Tally server(s).")
+        for h in res.hosts:
+            hc = st.columns([4, 1])
+            hc[0].markdown(f"**{h.ip}:{h.port}** — companies: {', '.join(h.companies) or '—'}")
+            if hc[1].button("Use this", key=f"use_{h.ip}"):
+                state["tally_host"] = h.ip
+                state["tally_port"] = h.port
+                st.rerun()
 
 # ============================ HISTORY =========================================
 with tab_hist:
