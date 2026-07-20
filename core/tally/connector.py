@@ -64,15 +64,26 @@ def _int(tree, tag: str) -> int:
 # request builders
 # --------------------------------------------------------------------------
 
-def _collection_request(collection_type: str) -> str:
-    """A generic 'export this master collection as XML' request (companies,
-    voucher types, …)."""
+def _esc(s: str) -> str:
+    return (s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+             .replace('"', "&quot;"))
+
+
+def _collection_request(collection_type: str, company: Optional[str] = None) -> str:
+    """A generic 'export this master collection as XML' request.
+
+    Masters (voucher types, ledgers, stock items…) are **per company**, so when a
+    company is given we scope the export with SVCURRENTCOMPANY — otherwise Tally
+    answers for whatever company is active in its UI, which may not be the one we
+    are about to import into (verified live: it silently read the wrong books)."""
+    scope = f"<SVCURRENTCOMPANY>{_esc(company)}</SVCURRENTCOMPANY>" if company else ""
     return (
         "<ENVELOPE>"
         "<HEADER><VERSION>1</VERSION><TALLYREQUEST>Export</TALLYREQUEST>"
         f"<TYPE>Collection</TYPE><ID>{collection_type}List</ID></HEADER>"
         "<BODY><DESC><STATICVARIABLES>"
         "<SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>"
+        f"{scope}"
         "</STATICVARIABLES><TDL><TDLMESSAGE>"
         f'<COLLECTION NAME="{collection_type}List" ISMODIFY="No">'
         f"<TYPE>{collection_type}</TYPE><NATIVEMETHOD>NAME</NATIVEMETHOD>"
@@ -81,11 +92,11 @@ def _collection_request(collection_type: str) -> str:
 
 
 def companies_request() -> str:
-    return _collection_request("Company")
+    return _collection_request("Company")   # global — not company-scoped
 
 
-def voucher_types_request() -> str:
-    return _collection_request("VoucherType")
+def voucher_types_request(company: Optional[str] = None) -> str:
+    return _collection_request("VoucherType", company)
 
 
 # --------------------------------------------------------------------------
@@ -182,8 +193,11 @@ def list_open_companies(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT,
 
 
 def existing_voucher_types(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT,
-                           timeout: float = 10.0) -> set[str]:
-    return set(parse_voucher_types(_post(host, port, voucher_types_request(), timeout=timeout)))
+                           company: Optional[str] = None, timeout: float = 10.0) -> set[str]:
+    """Voucher-type names defined in ``company`` (scoped — pass the exact Tally
+    company name so 'create only missing' compares against the right books)."""
+    return set(parse_voucher_types(
+        _post(host, port, voucher_types_request(company), timeout=timeout)))
 
 
 def import_xml(xml: str, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT,

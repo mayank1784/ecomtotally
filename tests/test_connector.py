@@ -18,6 +18,15 @@ def test_requests_are_wellformed_export_collections():
     assert "<TYPE>VoucherType</TYPE>" in tc.voucher_types_request()
 
 
+def test_voucher_types_request_is_company_scoped():
+    # masters are per-company: unscoped reads the UI-active company (real bug found
+    # live), so a company name must inject SVCURRENTCOMPANY.
+    assert "SVCURRENTCOMPANY" not in tc.voucher_types_request()
+    scoped = tc.voucher_types_request("Jain & Co (WB)")
+    assert "<SVCURRENTCOMPANY>Jain &amp; Co (WB)</SVCURRENTCOMPANY>" in scoped
+    assert "SVCURRENTCOMPANY" not in tc.companies_request()   # company list is global
+
+
 # ---- collection response parsing --------------------------------------------
 
 def test_parse_companies_child_and_attr_forms():

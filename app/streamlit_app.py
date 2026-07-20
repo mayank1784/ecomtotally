@@ -149,7 +149,7 @@ def voucher_type_setup(active, key):
                 elif active.tally_name not in pr.companies:
                     st.error(f"Open **{active.tally_name}** in Tally first.")
                 else:
-                    existing = existing_voucher_types(host, port)
+                    existing = existing_voucher_types(host, port, company=active.tally_name)
                     missing = collect_voucher_types(active, existing=existing)
                     if not missing:
                         st.success("All voucher types already exist in Tally. ✓")
