@@ -123,7 +123,14 @@ with st.sidebar:
         idx = ids.index(state["active_company"]) if state["active_company"] in ids else 0
         state["active_company"] = st.selectbox("Active company", ids, index=idx,
                                                format_func=lambda i: names[i], key="active_company_sel")
-        touch_company(conn, state["active_company"])
+        # Only stamp last_used when the selection actually changes — not on every
+        # rerun — and never let a transient DB lock crash the whole app.
+        if state.get("_touched") != state["active_company"]:
+            try:
+                touch_company(conn, state["active_company"])
+                state["_touched"] = state["active_company"]
+            except Exception:  # noqa: BLE001
+                pass
     else:
         st.warning("Add a company in the **Tally Company** tab.")
     # Canonical widget pattern: session_state seeded once (in ss()), widget owns

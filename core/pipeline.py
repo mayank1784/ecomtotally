@@ -39,12 +39,28 @@ def _parse(report_type: str, path: str, company: Company) -> list[NormalizedLine
 def _parse_flipkart(path: str, company: Company, conn: sqlite3.Connection) -> list[NormalizedLine]:
     """Flipkart sales + cashback. The Sales Report's Order Item ID -> HSN map is
     persisted so a cashback note for an order sold in an EARLIER month still
-    resolves its HSN; a rate-based fallback covers anything never seen."""
+    resolves its HSN; a rate-based fallback covers anything never seen.
+
+    The workbook is opened once and each sheet parsed once (Sales Report feeds
+    both the sales lines and the HSN map) — openpyxl re-parsing the same sheet
+    was the main upload-time cost."""
+    import pandas as pd
+    from core.parsers.flipkart_sales import sales_lines_from_df
+    from core.parsers.flipkart_cashback import hsn_map_from_df, cashback_lines_from_df
+
     g, cid = company.gstin or None, company.company_id
-    sales = parse_flipkart_sales(path, g, cid)
-    save_flipkart_hsns(conn, cid, flipkart_item_hsn_map(path))     # learn this file
+    book = pd.ExcelFile(path, engine="openpyxl")
+    sales_df = book.parse("Sales Report")
+    sales = sales_lines_from_df(sales_df, g, cid)
+    file_map = hsn_map_from_df(sales_df)
+    save_flipkart_hsns(conn, cid, file_map)                        # learn this file
     persistent = load_flipkart_hsns(conn, cid)                     # incl. prior months
-    cashback = parse_flipkart_cashback(path, g, cid, hsn_map=persistent)
+    try:
+        cashback_df = book.parse("Cash Back Report")
+    except Exception:  # noqa: BLE001 — sheet may be absent (cashback-free month)
+        cashback_df = None
+    cashback = (cashback_lines_from_df(cashback_df, g, cid, {**persistent, **file_map})
+                if cashback_df is not None else [])
 
     # rate-based fallback: for a cashback line whose order was never in any Sales
     # Report, borrow the most common HSN seen for that rate so the note still has

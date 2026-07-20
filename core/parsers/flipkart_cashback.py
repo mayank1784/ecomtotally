@@ -29,6 +29,16 @@ INVERSION = {
 }
 
 
+def hsn_map_from_df(sr) -> dict[str, str]:
+    """Order Item ID -> HSN from an already-parsed Sales Report DataFrame."""
+    out: dict[str, str] = {}
+    for oid, hsn in zip(sr.get("Order Item ID", []), sr.get("HSN Code", [])):
+        k = clean_str(oid)
+        if k:
+            out[k] = normalize_hsn(hsn)
+    return out
+
+
 def flipkart_item_hsn_map(path: str) -> dict[str, str]:
     """Order Item ID -> HSN from a Flipkart Sales Report. Cash Back rows carry no
     HSN, so this is how we resolve it (without one Tally shows "HSN Not
@@ -38,12 +48,7 @@ def flipkart_item_hsn_map(path: str) -> dict[str, str]:
                            usecols=lambda c: c in ("Order Item ID", "HSN Code"))
     except Exception:  # noqa: BLE001
         return {}
-    out: dict[str, str] = {}
-    for oid, hsn in zip(sr.get("Order Item ID", []), sr.get("HSN Code", [])):
-        k = clean_str(oid)
-        if k:
-            out[k] = normalize_hsn(hsn)
-    return out
+    return hsn_map_from_df(sr)
 
 
 def parse_flipkart_cashback(
@@ -53,9 +58,20 @@ def parse_flipkart_cashback(
     hsn_map: Optional[dict[str, str]] = None,
 ) -> list[NormalizedLine]:
     df = pd.read_excel(path, sheet_name="Cash Back Report", engine="openpyxl")
-    # this file's Sales Report first, then a persistent cross-month map (orders
-    # sold in an earlier file) supplied by the pipeline.
-    hsn_by_item = {**(hsn_map or {}), **flipkart_item_hsn_map(path)}
+    # Use the supplied map (the pipeline passes one that already includes this
+    # file's Sales Report); only re-read the Sales Report when called standalone.
+    hsn_by_item = dict(hsn_map or {}) or flipkart_item_hsn_map(path)
+    return cashback_lines_from_df(df, selected_gstin, company_id, hsn_by_item)
+
+
+def cashback_lines_from_df(
+    df,
+    selected_gstin: Optional[str] = None,
+    company_id: Optional[str] = None,
+    hsn_by_item: Optional[dict[str, str]] = None,
+) -> list[NormalizedLine]:
+    """Build cashback lines from an already-parsed Cash Back Report DataFrame."""
+    hsn_by_item = hsn_by_item or {}
     lines: list[NormalizedLine] = []
 
     for i, row in df.iterrows():

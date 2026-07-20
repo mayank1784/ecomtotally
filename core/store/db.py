@@ -120,9 +120,20 @@ CREATE TABLE IF NOT EXISTS audit_log (
 
 def connect(path: str | Path) -> sqlite3.Connection:
     # check_same_thread=False: single-user app, but Streamlit reruns across
-    # worker threads and shares one cached connection.
-    conn = sqlite3.connect(str(path), check_same_thread=False)
+    # worker threads and opens a fresh connection per run, so several connections
+    # can touch the file at once. WAL + a generous busy_timeout let those
+    # overlapping reads/writes wait for each other instead of crashing with
+    # "database is locked" (the failure seen on Windows during a long process()).
+    conn = sqlite3.connect(str(path), check_same_thread=False, timeout=30.0)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 30000")   # wait up to 30s for a lock
+    if str(path) != ":memory:":
+        # WAL is file-backed; skip for in-memory test DBs (unsupported there).
+        try:
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA synchronous = NORMAL")
+        except sqlite3.OperationalError:
+            pass
     conn.execute("PRAGMA foreign_keys = ON")
     conn.executescript(SCHEMA)
     return conn

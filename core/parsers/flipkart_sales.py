@@ -45,6 +45,16 @@ def parse_flipkart_sales(
     company_id: Optional[str] = None,
 ) -> list[NormalizedLine]:
     df = pd.read_excel(path, sheet_name="Sales Report", engine="openpyxl")
+    return sales_lines_from_df(df, selected_gstin, company_id)
+
+
+def sales_lines_from_df(
+    df,
+    selected_gstin: Optional[str] = None,
+    company_id: Optional[str] = None,
+) -> list[NormalizedLine]:
+    """Build sales lines from an already-parsed Sales Report DataFrame (lets the
+    pipeline parse the sheet once and reuse it for the HSN map too)."""
     lines: list[NormalizedLine] = []
 
     for i, row in df.iterrows():
