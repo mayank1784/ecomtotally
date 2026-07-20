@@ -3,6 +3,22 @@
 The app runs locally on your PC and opens in your web browser — nothing is sent
 anywhere. There are two ways to install it; **Option A is recommended.**
 
+## What the app does
+
+Converts monthly Amazon / Meesho / Flipkart reports into Tally Prime import XML,
+per GSTIN. Two modes:
+
+- **Per-invoice** (Import Data → Manage Data → Generate XML): one Tally voucher
+  per marketplace order.
+- **Aggregated state-wise** (🧮 tab): one voucher per **platform + state** for the
+  month — every HSN's sales, returns and Flipkart cashback netted into a single
+  stock line — and a **reconciliation** against each platform's own (state, rate)
+  aggregate report (download the sample templates from that tab). Flipkart
+  cashback is folded into the net.
+
+Companies (one per GSTIN) are managed in the **Tally Company** tab and switched
+from the sidebar; processing shows live progress.
+
 ---
 
 ## Option A — Double-click launcher (easiest, recommended)
