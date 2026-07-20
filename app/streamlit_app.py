@@ -152,8 +152,12 @@ def run_process(seed=False):
         st.warning("Upload at least one report in **Import Data**.")
         return
     try:
-        state["result"] = process(active, files, conn, seed_new_items=seed,
-                                   period=state["period"])
+        with st.status("Processing uploaded files…", expanded=True) as status:
+            state["result"] = process(
+                active, files, conn, seed_new_items=seed, period=state["period"],
+                progress=lambda m: status.write(m),
+            )
+            status.update(label="Processing complete ✓", state="complete", expanded=False)
     except Exception as e:  # noqa: BLE001 — surface, don't kill the session
         state["result"] = None
         st.error(f"Processing failed: {e}")
@@ -169,10 +173,13 @@ def run_aggregate(seed=False):
         return
     agg_files = {ch: u["path"] for ch, u in state["aggregate_uploads"].items()}
     try:
-        state["agg_result"] = process_aggregated(
-            active, files, conn, period=state["period"], seed_new_items=seed,
-            aggregate_files=agg_files or None,
-        )
+        with st.status("Building aggregated vouchers…", expanded=True) as status:
+            state["agg_result"] = process_aggregated(
+                active, files, conn, period=state["period"], seed_new_items=seed,
+                aggregate_files=agg_files or None,
+                progress=lambda m: status.write(m),
+            )
+            status.update(label="Aggregation complete ✓", state="complete", expanded=False)
     except Exception as e:  # noqa: BLE001
         state["agg_result"] = None
         st.error(f"Aggregation failed: {e}")
@@ -252,6 +259,13 @@ with tab_import:
         st.divider()
         if st.button("▶ Process uploaded files", type="primary"):
             run_process()
+        # Inline outcome so success is visible right here — no need to hop tabs.
+        r = state["result"]
+        if r:
+            c = r.summary.get("count", 0)
+            st.success(f"✓ Processed **{c:,}** vouchers. "
+                       f"{len(r.divergences)} new item(s), {len(r.hsn_issues)} HSN issue(s). "
+                       "Review in **Manage Data**, generate in **Generate XML**.")
 
 # ============================ MANAGE DATA =====================================
 with tab_manage:

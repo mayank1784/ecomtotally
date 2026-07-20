@@ -113,10 +113,25 @@ class ProcessResult:
         return list(rows.values())
 
 
-def _parse_all(company: Company, files: dict[str, str], conn: sqlite3.Connection) -> list[NormalizedLine]:
+def _noop(_msg: str) -> None:
+    pass
+
+
+# Friendly labels for the progress callback.
+_REPORT_LABEL = {
+    "amazon_b2c": "Amazon MTR B2C",
+    "meesho_sales": "Meesho sales",
+    "meesho_returns": "Meesho returns",
+    "flipkart": "Flipkart (sales + cashback)",
+}
+
+
+def _parse_all(company: Company, files: dict[str, str], conn: sqlite3.Connection,
+               progress=_noop) -> list[NormalizedLine]:
     """Parse every uploaded report into normalized, GSTIN-filtered lines."""
     lines: list[NormalizedLine] = []
     for report_type, path in files.items():
+        progress(f"Parsing {_REPORT_LABEL.get(report_type, report_type)}…")
         if report_type == "flipkart":
             lines.extend(_parse_flipkart(path, company, conn))
         else:
@@ -130,12 +145,14 @@ def process(
     conn: sqlite3.Connection,
     seed_new_items: bool = False,
     period: Optional[str] = None,   # 'YYYY-MM' — for report_month date clamping
+    progress=_noop,                 # optional callback(str) for UI progress
 ) -> ProcessResult:
     # 1. parse + filter to the company's GSTIN
-    lines = _parse_all(company, files, conn)
+    lines = _parse_all(company, files, conn, progress)
     cashback_hsn_unresolved = sum(1 for ln in lines if ln.is_cashback and not ln.hsn)
 
     # 2. apply remembered HSN conversions, then validate HSN + item divergence
+    progress("Checking item master & HSN…")
     apply_remaps(lines, load_remaps(conn, company.company_id))
     im = ItemMaster(conn, company)
     if seed_new_items:
@@ -144,10 +161,12 @@ def process(
     hsn_issues = validate_hsn(lines, load_hsn_rates(conn, company.company_id))
 
     # 3. build vouchers, assign stable Tally invoice numbers + back-map, reconcile
+    progress(f"Building {len(lines):,} lines into vouchers…")
     vouchers = build_vouchers(lines, company, period=period)
     number_vouchers(conn, company, vouchers)
     invariant_issues = check_invariants(vouchers)
     summary = summarize(vouchers)
+    progress(f"Done — {len(vouchers):,} vouchers.")
 
     # 4. idempotency
     done = already_exported(conn, company.company_id)
@@ -201,13 +220,15 @@ def process_aggregated(
     period: Optional[str] = None,
     seed_new_items: bool = False,
     aggregate_files: Optional[dict[str, str]] = None,   # channel -> aggregate report path
+    progress=_noop,                                     # optional callback(str) for UI progress
 ) -> AggregateResult:
     from core.transform.aggregate import build_aggregated_vouchers
     from core.validate.consolidated import reconcile
 
-    lines = _parse_all(company, files, conn)
+    lines = _parse_all(company, files, conn, progress)
     cashback_hsn_unresolved = sum(1 for ln in lines if ln.is_cashback and not ln.hsn)
 
+    progress("Checking item master & HSN…")
     apply_remaps(lines, load_remaps(conn, company.company_id))
     im = ItemMaster(conn, company)
     if seed_new_items:
@@ -215,9 +236,15 @@ def process_aggregated(
     divergences = im.detect(lines)
     hsn_issues = validate_hsn(lines, load_hsn_rates(conn, company.company_id))
 
+    progress(f"Aggregating {len(lines):,} lines by state & HSN…")
     vouchers, rows = build_aggregated_vouchers(lines, company, period=period)
     invariant_issues = check_invariants(vouchers)
-    recon = reconcile(rows, aggregate_files, company.gstin or None) if aggregate_files else []
+    if aggregate_files:
+        progress("Reconciling against aggregate reports…")
+        recon = reconcile(rows, aggregate_files, company.gstin or None)
+    else:
+        recon = []
+    progress(f"Done — {len(vouchers):,} vouchers.")
 
     return AggregateResult(
         lines=lines, vouchers=vouchers, rows=rows, divergences=divergences,
