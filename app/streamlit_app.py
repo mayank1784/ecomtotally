@@ -75,6 +75,13 @@ def get_conn():
     return conn
 
 
+def valid_gstin(g: str) -> bool:
+    """Blank (all-GSTINs) or a 15-char alphanumeric GSTIN starting with a 2-digit
+    state code."""
+    g = (g or "").strip()
+    return g == "" or (len(g) == 15 and g.isalnum() and g[:2].isdigit())
+
+
 def show_table(rows, **_kw):
     """Render tabular data WITHOUT pyarrow.
 
@@ -123,6 +130,14 @@ with st.sidebar:
         idx = ids.index(state["active_company"]) if state["active_company"] in ids else 0
         state["active_company"] = st.selectbox("Active company", ids, index=idx,
                                                format_func=lambda i: names[i], key="active_company_sel")
+        # Switching company must clear uploaded files + results so one GSTIN's data
+        # can never leak into another's vouchers.
+        if state.get("_prev_company") not in (None, state["active_company"]):
+            state["uploads"] = {}
+            state["aggregate_uploads"] = {}
+            state["result"] = None
+            state["agg_result"] = None
+        state["_prev_company"] = state["active_company"]
         # Only stamp last_used when the selection actually changes — not on every
         # rerun — and never let a transient DB lock crash the whole app.
         if state.get("_touched") != state["active_company"]:
@@ -194,29 +209,74 @@ tab_co, tab_import, tab_manage, tab_custom, tab_recon, tab_agg, tab_gen, tab_his
 # ============================ TALLY COMPANY ===================================
 with tab_co:
     st.subheader("Companies — one per GSTIN")
+    st.caption("Switch the active company in the sidebar. Edit a company's "
+               "ledgers, voucher types & policies in **Customize Master**.")
     for c in companies:
         with st.container(border=True):
-            a, b = st.columns([5, 1])
+            a, b, d = st.columns([5, 1, 1])
             a.markdown(f"**{c.tally_name}**  \nGSTIN `{c.gstin or '(blank = all)'}` · "
-                       f"home state **{c.home_state or '—'}** · stock name = `{c.stock_name_strategy}`")
-            if b.button("Delete", key=f"del_{c.company_id}"):
+                       f"home state **{c.home_state or '—'}** · stock name = "
+                       f"`{c.stock_name_strategy}` · voucher types: "
+                       f"`{c.voucher_types.sales}`, `{c.voucher_types.credit_note}`…")
+            if b.button("Duplicate", key=f"dup_{c.company_id}"):
+                state["_dup_from"] = c.company_id
+                st.rerun()
+            confirm = d.checkbox("confirm", key=f"delc_{c.company_id}")
+            if d.button("Delete", key=f"del_{c.company_id}", disabled=not confirm):
                 delete_company(conn, c.company_id)
                 st.rerun()
 
-    st.markdown("##### Add / update a company")
+    # ---- duplicate an existing company's full config to a new GSTIN ----
+    if state.get("_dup_from"):
+        src = get_company(conn, state["_dup_from"])
+        if src:
+            st.markdown(f"##### Duplicate **{src.tally_name}** → new company")
+            with st.form("dup_company"):
+                col = st.columns(2)
+                ncid = col[0].text_input("New company id (slug)")
+                ngstin = col[1].text_input("New GSTIN")
+                ntname = st.text_input("New Tally company name", src.tally_name)
+                cc = st.columns(2)
+                do = cc[0].form_submit_button("Create duplicate", type="primary")
+                cancel = cc[1].form_submit_button("Cancel")
+                if cancel:
+                    state["_dup_from"] = None
+                    st.rerun()
+                if do:
+                    import dataclasses as dc
+                    if not ncid.strip() or get_company(conn, ncid.strip()):
+                        st.error("Enter a unique company id (slug).")
+                    elif not valid_gstin(ngstin):
+                        st.error("GSTIN must be 15 characters (or blank).")
+                    else:
+                        nc = dc.replace(src, company_id=ncid.strip(),
+                                        gstin=ngstin.strip(), tally_name=ntname.strip())
+                        save_company(conn, nc)
+                        state["_dup_from"] = None
+                        st.success(f"Created {ntname} (copied all settings).")
+                        st.rerun()
+
+    st.markdown("##### Add a new company")
     with st.form("add_company"):
         col = st.columns(3)
         cid = col[0].text_input("Company id (slug)", placeholder="jain_delhi")
         tname = col[1].text_input("Tally company name", placeholder="Jain Enterprises")
         gstin = col[2].text_input("GSTIN (blank = all)", placeholder="07AZYPK0127D1ZE")
-        if st.form_submit_button("Save company"):
-            if cid and tname:
+        st.caption("Ledger names, voucher types & policies start from sensible "
+                   "defaults — tune them per company in **Customize Master** after adding.")
+        if st.form_submit_button("Add company", type="primary"):
+            if not cid.strip() or not tname.strip():
+                st.error("Company id and Tally name are required.")
+            elif get_company(conn, cid.strip()):
+                st.error(f"Company id '{cid.strip()}' already exists — pick another slug, "
+                         "or edit it via the sidebar + Customize Master.")
+            elif not valid_gstin(gstin):
+                st.error("GSTIN must be 15 characters (or blank for all GSTINs).")
+            else:
                 save_company(conn, Company(company_id=cid.strip(), tally_name=tname.strip(),
                                            gstin=gstin.strip()))
-                st.success(f"Saved {tname}")
+                st.success(f"Added {tname}.")
                 st.rerun()
-            else:
-                st.error("Company id and Tally name are required.")
 
 # ============================ IMPORT DATA =====================================
 with tab_import:
@@ -359,6 +419,18 @@ with tab_custom:
             cgst = t[0].text_input("CGST", active.tax_ledgers.cgst)
             sgst = t[1].text_input("SGST", active.tax_ledgers.sgst)
             igst = t[2].text_input("IGST", active.tax_ledgers.igst)
+            st.markdown("**Voucher types** — must match the names in Tally "
+                        "(create them from the Generate tab if missing)")
+            v = st.columns(4)
+            vt_sales = v[0].text_input("Sales", active.voucher_types.sales)
+            vt_ret = v[1].text_input("Return", active.voucher_types.ret)
+            vt_cn = v[2].text_input("Credit Note", active.voucher_types.credit_note)
+            vt_dn = v[3].text_input("Debit Note", active.voucher_types.debit_note)
+            st.markdown("**Unit & cashback**")
+            u = st.columns(3)
+            unit_name = u[0].text_input("Unit name", active.unit_name)
+            unit_uqc = u[1].text_input("Unit UQC", active.unit_uqc)
+            cb_prefix = u[2].text_input("Cashback ledger prefix", active.cashback_ledger_prefix)
             st.markdown("**Strategy & policies**")
             q = st.columns(3)
             strat = q[0].selectbox("Stock name strategy", ["sku", "hsn", "product"],
@@ -374,7 +446,10 @@ with tab_custom:
                     party=dc.replace(active.party, amazon=amazon, meesho=meesho, flipkart=flipkart),
                     sales_ledgers=dc.replace(active.sales_ledgers, local=local, interstate=inter),
                     tax_ledgers=dc.replace(active.tax_ledgers, cgst=cgst, sgst=sgst, igst=igst),
+                    voucher_types=dc.replace(active.voucher_types, sales=vt_sales, ret=vt_ret,
+                                             credit_note=vt_cn, debit_note=vt_dn),
                     roundoff_ledger=roundoff, stock_name_strategy=strat,
+                    unit_name=unit_name, unit_uqc=unit_uqc, cashback_ledger_prefix=cb_prefix,
                     voucher_date_policy=vdate, return_date_policy=rdate,
                 )
                 save_company(conn, nc)
