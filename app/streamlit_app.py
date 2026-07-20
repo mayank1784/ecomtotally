@@ -497,10 +497,9 @@ with tab_agg:
                         state["agg_result"] = None
                         st.rerun()
 
-        b1, b2 = st.columns(2)
-        if b1.button("🧮 Build aggregated vouchers", type="primary"):
-            run_aggregate()
-        if b2.button("🧮 Build + auto-seed new items"):
+        # Single action — always auto-seeds any new items so the build never
+        # blocks on unseen (item, HSN) pairs.
+        if st.button("🧮 Build aggregated vouchers", type="primary"):
             run_aggregate(seed=True)
 
         ar = state["agg_result"]
