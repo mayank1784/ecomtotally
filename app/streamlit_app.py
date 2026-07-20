@@ -10,8 +10,10 @@ Thin UI over `core/`. Run:  .venv/bin/streamlit run app/streamlit_app.py
 from __future__ import annotations
 
 import os
+import re
 import sys
 import tempfile
+import dataclasses as dc
 from datetime import date
 from decimal import Decimal
 
@@ -82,21 +84,22 @@ def build_envelope_str(active, vouchers, masters_xml) -> str:
     return buf.getvalue()
 
 
-def import_to_tally(active, vouchers, masters_xml, period, key):
-    """One-click direct import into a running Tally: guard the open company, POST
-    the envelope, show Tally's result, and record the export on success."""
+def import_to_tally(active, vouchers, period, key, include_masters=True):
+    """One-click direct import into a running Tally: guard the open company, build
+    only the masters Tally is missing, POST, show the result, record on success."""
     host, port = state["tally_host"], int(state["tally_port"])
     if not st.button(f"📤 Import directly into Tally ({host}:{port})", key=key,
                      disabled=not vouchers):
         return
-    from core.tally.connector import ping, import_xml
+    from core.tally.connector import ping, import_xml, fetch_existing_masters
+    from core.tally.masters import collect_masters, collect_voucher_types
     res = None
     with st.status(f"Connecting to Tally at {host}:{port}…", expanded=True) as status:
         pr = ping(host, port, timeout=5)
         if not pr.reachable:
             status.update(label="Cannot reach Tally", state="error")
-            st.error(f"Tally not reachable at {host}:{port}. Enable its HTTP server "
-                     f"and set the address in **🔌 Tally Connect**. ({pr.error})")
+            st.error(f"Tally not reachable at {host}:{port}. Set the address in "
+                     f"**🔌 Tally Connect** or the start screen. ({pr.error})")
             return
         status.write(f"Connected. Open companies: {', '.join(pr.companies) or '—'}")
         if active.tally_name not in pr.companies:
@@ -105,9 +108,16 @@ def import_to_tally(active, vouchers, masters_xml, period, key):
                      f"{', '.join(pr.companies) or 'none'}). Open the matching company "
                      "in Tally and retry — importing into the wrong company is blocked.")
             return
+        masters = ""
+        if include_masters:
+            status.write("Fetching existing masters (to create only what's missing)…")
+            em = fetch_existing_masters(host, port, active.tally_name)
+            vt = collect_voucher_types(active, existing=em.voucher_types)
+            mk = collect_masters(vouchers, active, existing_ledgers=em.ledgers,
+                                 existing_stock=em.stock_items, existing_units=em.units)
+            masters = (vt + "\n" + mk) if vt else mk
         status.write(f"Importing {len(vouchers)} vouchers…")
-        mx = masters_xml() if callable(masters_xml) else masters_xml   # build masters lazily
-        res = import_xml(build_envelope_str(active, vouchers, mx), host, port)
+        res = import_xml(build_envelope_str(active, vouchers, masters), host, port)
         status.update(label="Import finished ✓" if res.ok else "Tally reported problems",
                       state="complete" if res.ok else "error", expanded=False)
     if res and res.ok:
@@ -141,7 +151,8 @@ def voucher_type_setup(active, key):
                                mime="application/xml", key=key)
         with c2:
             host, port = state["tally_host"], int(state["tally_port"])
-            if st.button("⚡ Create missing types in Tally", key=key + "_direct"):
+            if state["mode"] == "connected" and st.button("⚡ Create missing types in Tally",
+                                                          key=key + "_direct"):
                 from core.tally.connector import ping, existing_voucher_types, import_xml
                 pr = ping(host, port, timeout=5)
                 if not pr.reachable:
@@ -164,6 +175,78 @@ def valid_gstin(g: str) -> bool:
     state code."""
     g = (g or "").strip()
     return g == "" or (len(g) == 15 and g.isalnum() and g[:2].isdigit())
+
+
+def _slug(name: str) -> str:
+    s = re.sub(r"[^a-z0-9]+", "_", (name or "").lower()).strip("_")
+    return s or "company"
+
+
+def get_or_link_company(conn, tally_name):
+    """Map an exact Tally company name to an app Company config — reusing an
+    existing record (exact, else case-insensitive → adopt the exact name) or
+    creating a minimal one so its GSTIN/ledger settings persist across runs."""
+    comps = list_companies(conn)
+    for c in comps:
+        if c.tally_name == tally_name:
+            return c
+    for c in comps:
+        if c.tally_name.lower() == tally_name.lower():
+            nc = dc.replace(c, tally_name=tally_name)
+            save_company(conn, nc)
+            return nc
+    nc = Company(company_id=_slug(tally_name), tally_name=tally_name, gstin="")
+    save_company(conn, nc)
+    return nc
+
+
+def render_welcome():
+    """Connection-first entry screen: connect to Tally, or work offline."""
+    st.title("📒 Jainco → Tally")
+    st.caption("Turn Amazon / Meesho / Flipkart reports into Tally vouchers. Start "
+               "by connecting to a running Tally, or work offline and download the XML.")
+    a, b = st.columns(2)
+    with a:
+        with st.container(border=True):
+            st.markdown("#### 🔌 Connect to Tally")
+            st.caption("Fetches your companies & masters from Tally and imports vouchers "
+                       "in one click. In Tally: **Gateway → F1 Help → Settings → "
+                       "Connectivity → acts as Server, port 9000**.")
+            hc = st.columns([3, 1])
+            state["tally_host"] = hc[0].text_input("Tally host / IP", state["tally_host"], key="w_host")
+            state["tally_port"] = int(hc[1].number_input("Port", value=int(state["tally_port"]),
+                                                         step=1, min_value=1, max_value=65535, key="w_port"))
+            if st.button("🔌 Connect", type="primary", key="w_connect"):
+                from core.tally.connector import ping
+                pr = ping(state["tally_host"], int(state["tally_port"]), timeout=5)
+                if pr.reachable:
+                    state["mode"] = "connected"
+                    state["tally_companies"] = pr.companies
+                    st.rerun()
+                else:
+                    st.error(f"Not reachable: {pr.error}")
+            if st.button("📡 Scan Wi-Fi for Tally", key="w_scan"):
+                from core.tally.discover import scan
+                with st.spinner("Scanning the local network…"):
+                    state["tally_scan"] = scan(port=int(state["tally_port"]))
+            res = state["tally_scan"]
+            if res:
+                st.caption(f"Found {len(res.hosts)} Tally host(s) on {res.base_ip}/24:")
+                for h in res.hosts:
+                    if st.button(f"Use {h.ip} — {', '.join(h.companies[:2]) or 'no companies'}",
+                                 key=f"w_use_{h.ip}"):
+                        state["tally_host"], state["tally_port"] = h.ip, h.port
+                        state["mode"] = "connected"
+                        state["tally_companies"] = h.companies
+                        st.rerun()
+    with b:
+        with st.container(border=True):
+            st.markdown("#### 📥 Work offline")
+            st.caption("Enter company details yourself and download the Tally import XML "
+                       "(the classic flow). You can switch to a live connection anytime.")
+            if st.button("📥 Continue offline", key="w_offline"):
+                state["mode"] = "offline"
+                st.rerun()
 
 
 def show_table(rows, **_kw):
@@ -198,45 +281,78 @@ def ss():
     s.setdefault("agg_result", None)      # aggregated (state-wise) run
     s.setdefault("aggregate_uploads", {}) # channel -> {path, name, file_id} of the aggregate report
     s.setdefault("period", PERIOD_DEFAULT)
+    s.setdefault("mode", None)                # None until chosen; "connected" | "offline"
     s.setdefault("tally_host", "localhost")   # Feature 3: direct Tally connection
     s.setdefault("tally_port", 9000)
     s.setdefault("tally_scan", None)          # last LAN scan result
+    s.setdefault("tally_companies", [])       # companies reported by connected Tally
     return s
 
 
 conn = get_conn()
 state = ss()
+
+# ---- entry gate: connect to Tally, or work offline ----------------------------
+if state["mode"] is None:
+    render_welcome()
+    st.stop()
+
+CONNECTED = state["mode"] == "connected"
 companies = list_companies(conn)
 
-# ---- sidebar: active company + run --------------------------------------------
+# ---- sidebar: mode + active company -------------------------------------------
 with st.sidebar:
     st.title("📒 Jainco → Tally")
-    if companies:
+    if CONNECTED:
+        st.success(f"🔌 Connected · {state['tally_host']}:{int(state['tally_port'])}")
+    else:
+        st.info("📥 Offline mode (download XML)")
+    if st.button("⟲ Change connection / mode"):
+        state["mode"] = None
+        st.rerun()
+
+    if CONNECTED:
+        # Company list comes from Tally (exact names); link to an app config record.
+        tcos = state.get("tally_companies") or []
+        if tcos:
+            sel = st.selectbox("Company (from Tally)", tcos, key="conn_co_sel")
+            linked = get_or_link_company(conn, sel)
+            state["active_company"] = linked.company_id
+            if not linked.gstin:
+                g = st.text_input("This company's GSTIN (needed to filter report rows)",
+                                  key="conn_gstin", placeholder="07AZYPK0127D1ZE")
+                if g and valid_gstin(g):
+                    save_company(conn, dc.replace(linked, gstin=g.strip()))
+                    st.rerun()
+                elif g:
+                    st.warning("GSTIN must be 15 characters.")
+        else:
+            st.warning("Tally reported no open companies. Open one in Tally, then "
+                       "⟲ reconnect.")
+    elif companies:
         names = {c.company_id: f"{c.tally_name} · {c.gstin or 'all GSTINs'}" for c in companies}
         ids = list(names)
         idx = ids.index(state["active_company"]) if state["active_company"] in ids else 0
         state["active_company"] = st.selectbox("Active company", ids, index=idx,
                                                format_func=lambda i: names[i], key="active_company_sel")
-        # Switching company must clear uploaded files + results so one GSTIN's data
-        # can never leak into another's vouchers.
-        if state.get("_prev_company") not in (None, state["active_company"]):
-            state["uploads"] = {}
-            state["aggregate_uploads"] = {}
-            state["result"] = None
-            state["agg_result"] = None
-        state["_prev_company"] = state["active_company"]
-        # Only stamp last_used when the selection actually changes — not on every
-        # rerun — and never let a transient DB lock crash the whole app.
-        if state.get("_touched") != state["active_company"]:
-            try:
-                touch_company(conn, state["active_company"])
-                state["_touched"] = state["active_company"]
-            except Exception:  # noqa: BLE001
-                pass
     else:
         st.warning("Add a company in the **Tally Company** tab.")
-    # Canonical widget pattern: session_state seeded once (in ss()), widget owns
-    # the value via its key — no manual reassignment, no value/session conflict.
+
+    # Switching company clears uploads/results so one GSTIN's data can't leak into
+    # another's; stamp last_used once per change (never crash on a transient lock).
+    if state.get("_prev_company") not in (None, state.get("active_company")):
+        state["uploads"] = {}
+        state["aggregate_uploads"] = {}
+        state["result"] = None
+        state["agg_result"] = None
+    state["_prev_company"] = state.get("active_company")
+    if state.get("active_company") and state.get("_touched") != state["active_company"]:
+        try:
+            touch_company(conn, state["active_company"])
+            state["_touched"] = state["active_company"]
+        except Exception:  # noqa: BLE001
+            pass
+
     st.text_input("Period (YYYY-MM)", key="period")
     st.divider()
     st.caption(f"DB: `{default_db_path()}`")
@@ -746,11 +862,9 @@ with tab_agg:
                     st.download_button("⬇ Download " + fname, f, file_name=fname,
                                        mime="application/xml")
                 st.success(f"Generated {len(ar.vouchers)} aggregated vouchers → recorded in export log.")
-            # Or push straight into a running Tally (see 🔌 Tally Connect).
-            if can:
-                import_to_tally(active, ar.vouchers,
-                                lambda: collect_masters(ar.vouchers, active),
-                                state["period"], key="imp_agg")
+            # Connected? push straight into Tally (creates only the missing masters).
+            if CONNECTED and can:
+                import_to_tally(active, ar.vouchers, state["period"], key="imp_agg")
 
 # ============================ GENERATE ========================================
 with tab_gen:
@@ -781,11 +895,10 @@ with tab_gen:
             with open(out_path, "rb") as f:
                 st.download_button("⬇ Download " + fname, f, file_name=fname, mime="application/xml")
             st.success(f"Generated {len(vouchers)} vouchers → recorded in export log.")
-        # Or push straight into a running Tally (see 🔌 Tally Connect).
-        if can:
-            import_to_tally(active, vouchers,
-                            (lambda: collect_masters(vouchers, active)) if include_masters else "",
-                            state["period"], key="imp_gen")
+        # Connected? push straight into Tally (creates only the missing masters).
+        if CONNECTED and can:
+            import_to_tally(active, vouchers, state["period"], key="imp_gen",
+                            include_masters=include_masters)
 
 # ============================ TALLY CONNECT ===================================
 with tab_conn:

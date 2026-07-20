@@ -200,6 +200,41 @@ def existing_voucher_types(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT,
         _post(host, port, voucher_types_request(company), timeout=timeout)))
 
 
+def existing_ledgers(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT,
+                     company: Optional[str] = None, timeout: float = 30.0) -> set[str]:
+    return set(_names(_post(host, port, _collection_request("Ledger", company), timeout), "LEDGER"))
+
+
+def existing_stock_items(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT,
+                         company: Optional[str] = None, timeout: float = 30.0) -> set[str]:
+    return set(_names(_post(host, port, _collection_request("StockItem", company), timeout), "STOCKITEM"))
+
+
+def existing_units(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT,
+                   company: Optional[str] = None, timeout: float = 15.0) -> set[str]:
+    return set(_names(_post(host, port, _collection_request("Unit", company), timeout), "UNIT"))
+
+
+@dataclass
+class ExistingMasters:
+    voucher_types: set = field(default_factory=set)
+    ledgers: set = field(default_factory=set)
+    stock_items: set = field(default_factory=set)
+    units: set = field(default_factory=set)
+
+
+def fetch_existing_masters(host: str, port: int, company: str,
+                           timeout: float = 30.0) -> ExistingMasters:
+    """All the master name-sets we use to create only what's missing, scoped to
+    ``company`` (the exact Tally name)."""
+    return ExistingMasters(
+        voucher_types=existing_voucher_types(host, port, company, timeout),
+        ledgers=existing_ledgers(host, port, company, timeout),
+        stock_items=existing_stock_items(host, port, company, timeout),
+        units=existing_units(host, port, company, timeout),
+    )
+
+
 def import_xml(xml: str, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT,
                timeout: float = 120.0) -> ImportResult:
     """POST an import envelope and parse Tally's response."""

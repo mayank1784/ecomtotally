@@ -171,13 +171,23 @@ def collect_masters(
     vouchers: Iterable[Voucher],
     company: Company,
     windows_by_name: Optional[dict[str, list[Window]]] = None,
+    existing_ledgers: Optional[set] = None,
+    existing_stock: Optional[set] = None,
+    existing_units: Optional[set] = None,
 ) -> str:
     """Build the masters block for the batch.
 
     ``windows_by_name`` supplies effective-dated windows from the item master;
     when absent, a single window per stock name is synthesised from the vouchers
     (HSN+rate of first occurrence, effective from BASE_APPLICABLE).
+
+    ``existing_*`` (case-insensitive name sets, e.g. fetched from a connected
+    Tally) suppress masters that already exist, so a direct import creates only
+    what's missing.
     """
+    ex_led = {n.lower() for n in (existing_ledgers or set())}
+    ex_stk = {n.lower() for n in (existing_stock or set())}
+    ex_unit = {n.lower() for n in (existing_units or set())}
     vouchers = list(vouchers)
     ledgers: dict[str, str] = {}       # name -> xml (dedup)
     stock_names: dict[str, Window] = {}   # first-seen window per name
@@ -213,9 +223,12 @@ def collect_masters(
         add_ledger(company.roundoff_ledger, "Indirect Expenses")
 
     parts: list[str] = ["   <TALLYMESSAGE xmlns:UDF=\"TallyUDF\">"]
-    parts.extend(ledgers.values())
-    parts.append(unit_xml(company))
+    parts.extend(xml for name, xml in ledgers.items() if name.lower() not in ex_led)
+    if company.unit_name.lower() not in ex_unit:
+        parts.append(unit_xml(company))
     for name in sorted(stock_names):
+        if name.lower() in ex_stk:
+            continue
         wins = (windows_by_name or {}).get(name) or [stock_names[name]]
         parts.append(stockitem_xml(name, wins, company))
     parts.append("   </TALLYMESSAGE>")
