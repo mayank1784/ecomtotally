@@ -153,15 +153,16 @@ def parse_vouchers_detail(text: str) -> list[dict]:
 
 
 def delete_vouchers_xml(company: str, items: list[dict]) -> str:
-    """An import envelope that deletes the given vouchers by MASTERID."""
+    """An import envelope that deletes vouchers by REMOTEID. Only vouchers we
+    imported (which carry our deterministic REMOTEID) can be deleted this way —
+    Tally cannot match a voucher created without an app REMOTEID."""
     msgs = []
     for it in items:
         msgs.append(
             f'   <TALLYMESSAGE xmlns:UDF="TallyUDF">'
-            f'<VOUCHER ACTION="Delete" VCHTYPE="{_esc(it["vtype"])}">'
-            f'<MASTERID>{_esc(str(it["masterid"]))}</MASTERID>'
+            f'<VOUCHER REMOTEID="{_esc(str(it["remoteid"]))}" '
+            f'VCHTYPE="{_esc(it["vtype"])}" ACTION="Delete">'
             f'<DATE>{_esc(str(it.get("date", "")))}</DATE>'
-            f'<VOUCHERNUMBER>{_esc(str(it["number"]))}</VOUCHERNUMBER>'
             f"</VOUCHER></TALLYMESSAGE>")
     return (
         "<ENVELOPE><HEADER><TALLYREQUEST>Import Data</TALLYREQUEST></HEADER>"

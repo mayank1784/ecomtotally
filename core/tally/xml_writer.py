@@ -184,13 +184,23 @@ def _roundoff_block(company: Company, amount: Decimal) -> str:
 
 # ---- voucher ----------------------------------------------------------------
 
+def tally_remote_id(gstin: str, vch_type: str, vch_number: str) -> str:
+    """Deterministic REMOTEID stamped on every voucher we import. Tally's XML
+    gateway can only alter/delete a voucher matched by a REMOTEID it recorded at
+    creation (a voucher's auto GUID is NOT matchable), so this is what makes
+    re-import idempotent and 'clear a month' able to delete our own vouchers.
+    Stable across runs: same (company, type, number) -> same id."""
+    return f"JAINCO|{gstin}|{vch_type}|{vch_number}"
+
+
 def voucher_xml(v: Voucher, company: Company) -> str:
     is_note = v.vch_type in ("eCom Debit Note", "eCom Credit Note")
     entry_mode = "Accounting Invoice" if is_note else "Item Invoice"
     reg_state = company.cmp_state if False else v.cmp_state
+    rid = esc(tally_remote_id(v.cmp_gstin, v.vch_type, v.vch_number))
     parts: list[str] = []
     parts.append(
-        f'      <VOUCHER REMOTEID="" VCHKEY="" VCHTYPE="{esc(v.vch_type)}" ACTION="Create" OBJVIEW="Invoice Voucher View">'
+        f'      <VOUCHER REMOTEID="{rid}" VCHKEY="" VCHTYPE="{esc(v.vch_type)}" ACTION="Create" OBJVIEW="Invoice Voucher View">'
     )
     parts.append(f"       <DATE>{ymd(v.date)}</DATE>")
     parts.append(f"       <VCHSTATUSDATE>{ymd(v.date)}</VCHSTATUSDATE>")

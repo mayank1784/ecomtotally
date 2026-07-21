@@ -1186,8 +1186,12 @@ with tab_hist:
                 if cB.button("🗑 Delete from Tally", type="primary",
                              disabled=not (items and confirm), key="clr_do"):
                     from core.tally.connector import delete_vouchers
+                    from core.tally.xml_writer import tally_remote_id
                     from core.log import log, log_exception
                     try:
+                        # delete by our deterministic REMOTEID (only our imports match)
+                        for it in items:
+                            it["remoteid"] = tally_remote_id(active.gstin, it["vtype"], it["number"])
                         bar = st.progress(0.0, text="Deleting…")
                         BATCH, deleted, errs = 200, 0, 0
                         for i in range(0, len(items), BATCH):
