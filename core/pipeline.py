@@ -244,7 +244,8 @@ def process_aggregated(
     progress=_noop,                                     # optional callback(str) for UI progress
 ) -> AggregateResult:
     from core.transform.aggregate import build_aggregated_vouchers
-    from core.validate.consolidated import reconcile
+    from core.validate.consolidated import reconcile_maps
+    from core.parsers.aggregate_reports import build_reference, meesho_agg_from_lines
 
     log("aggregate.start", company=company.company_id, files=len(files), period=period)
     parse_errors: list = []
@@ -262,9 +263,22 @@ def process_aggregated(
     progress(f"Aggregating {len(lines):,} lines by state & HSN…")
     vouchers, rows = build_aggregated_vouchers(lines, company, period=period)
     invariant_issues = check_invariants(vouchers)
-    if aggregate_files:
-        progress("Reconciling against aggregate reports…")
-        recon = reconcile(rows, aggregate_files, company.gstin or None)
+    # Build a (state, rate) reference per channel: from an uploaded aggregate
+    # source (raw marketplace GSTR report or a manual CSV, auto-detected), and —
+    # for Meesho — auto-built from the invoice lines when no file is given.
+    refs: dict = {}
+    for ch, path in (aggregate_files or {}).items():
+        try:
+            refs[ch] = build_reference(ch, path, company.gstin or None)
+        except Exception as e:  # noqa: BLE001
+            log_exception("aggregate.reference_failed", e, channel=ch)
+    if "meesho" not in refs and any(ln.channel == "meesho" for ln in lines):
+        m = meesho_agg_from_lines(lines)
+        if m:
+            refs["meesho"] = m
+    if refs:
+        progress("Reconciling against marketplace GSTR figures…")
+        recon = reconcile_maps(rows, refs)
     else:
         recon = []
     progress(f"Done — {len(vouchers):,} vouchers.")

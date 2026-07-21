@@ -62,6 +62,26 @@ def test_one_voucher_per_channel_state_sign():
             assert v.taxable <= 0
 
 
+def test_b2cl_threshold_caps_interstate_vouchers():
+    """Inter-state aggregated vouchers are split below the B2C-Large limit so Tally
+    files them as B2C Small — while totals per (state, rate) are unchanged."""
+    import dataclasses as dc
+    from decimal import Decimal
+    c = resolve_company(GSTIN_DELHI)
+    lines = _all_lines()
+    vs, rows = build_aggregated_vouchers(lines, c, period="2026-06")   # default 1,00,000
+    over = [v for v in vs if v.gst_mode == "interstate" and abs(v.invoice_total) > Decimal("100000")]
+    assert not over, [(v.vch_number, float(v.invoice_total)) for v in over]
+    # conservation: voucher taxable total equals the aggregated-row total
+    vt = sum((v.taxable for v in vs), Decimal("0"))
+    rt = sum((r.taxable for r in rows), Decimal("0"))
+    assert abs(vt - rt) <= Decimal("0.02")
+    # disabling the cap ("0") produces fewer, larger vouchers (some over the limit)
+    vs0, _ = build_aggregated_vouchers(lines, dc.replace(c, b2cl_threshold="0"), period="2026-06")
+    assert len(vs0) < len(vs)
+    assert any(v.gst_mode == "interstate" and abs(v.invoice_total) > Decimal("100000") for v in vs0)
+
+
 def test_aggregate_conserves_net_taxable_per_channel():
     """Summing the aggregated rows per channel equals summing the raw signed
     taxable per channel — nothing is created or lost in the netting."""

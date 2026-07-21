@@ -874,8 +874,15 @@ with tab_custom:
                                    index=0 if active.voucher_date_policy == "order_date" else 1)
             rdate = q[2].selectbox("Return date", ["cancel_return_date", "order_date"],
                                    index=0 if active.return_date_policy == "cancel_return_date" else 1)
+            b2cl = st.text_input(
+                "B2C-Large split threshold (₹) — aggregated mode",
+                value=str(active.b2cl_threshold),
+                help="Inter-state aggregated vouchers above this invoice value are split "
+                     "so Tally files them as B2C Small (Table 7), not B2C Large. GST limit "
+                     "is ₹1,00,000. Set 0 to disable splitting.")
             if st.form_submit_button("Save configuration"):
                 import dataclasses as dc
+                b2cl_clean = "".join(ch for ch in (b2cl or "") if ch.isdigit()) or "0"
                 nc = dc.replace(
                     active,
                     party=dc.replace(active.party, amazon=amazon, meesho=meesho, flipkart=flipkart),
@@ -885,7 +892,7 @@ with tab_custom:
                                              credit_note=vt_cn, debit_note=vt_dn),
                     roundoff_ledger=roundoff, stock_name_strategy=strat,
                     unit_name=unit_name, unit_uqc=unit_uqc, cashback_ledger_prefix=cb_prefix,
-                    voucher_date_policy=vdate, return_date_policy=rdate,
+                    voucher_date_policy=vdate, return_date_policy=rdate, b2cl_threshold=b2cl_clean,
                 )
                 save_company(conn, nc)
                 st.success("Saved. Re-process to apply.")
@@ -970,14 +977,16 @@ with tab_agg:
     else:
         # ---- per-platform aggregate reports for reconciliation ----
         with st.container(border=True):
-            st.markdown("##### Aggregate reports (optional) — per-platform discrepancy check")
-            st.caption("Each marketplace's own **(state, rate)** taxable summary. We "
-                       "roll our per-(state,HSN) net up to (state, rate) and diff. "
-                       "Flipkart carries both GSTINs (filtered to this company); "
-                       "Amazon/Meesho are per-company files.")
+            st.markdown("##### Aggregate reports (optional) — reconcile vs marketplace GSTR")
+            st.caption("Drop each marketplace's **raw GSTR-1 report** — Amazon GSTR-1 "
+                       "workbook (`B2C Small`/`Large`), Flipkart GSTR (`Section 7(A)(2)` "
+                       "+ `7(B)(2)`) — and we build the **(state, rate)** reference "
+                       "automatically (B2C only, filtered to this GSTIN). A hand-built "
+                       "(state, rate) CSV also works. **Meesho needs no file — it's "
+                       "auto-built from the TCS files you already uploaded.**")
 
-            # Sample templates — the exact format each aggregate file must follow.
-            st.caption("📄 Sample templates (headers + a few example rows):")
+            # Sample templates for the manual-CSV alternative.
+            st.caption("📄 Manual-CSV templates (if you prefer to build them yourself):")
             scols = st.columns(len(AGG_SAMPLES))
             for (ch, label, path), col in zip(AGG_SAMPLES, scols):
                 if path.exists():
@@ -985,9 +994,9 @@ with tab_agg:
                                         file_name=path.name, mime="text/csv",
                                         key=f"agg_sample_{ch}")
 
-            AGG_PLATFORMS = [("flipkart", "Flipkart aggregate"),
-                             ("amazon", "Amazon aggregate"),
-                             ("meesho", "Meesho aggregate")]
+            AGG_PLATFORMS = [("flipkart", "Flipkart GSTR / CSV"),
+                             ("amazon", "Amazon GSTR-1 / CSV"),
+                             ("meesho", "Meesho CSV (optional — auto by default)")]
             acols = st.columns(3)
             for (ch, label), col in zip(AGG_PLATFORMS, acols):
                 au = col.file_uploader(label, type=["csv", "xlsx", "xls"], key=f"agg_up_{ch}")
@@ -1021,6 +1030,13 @@ with tab_agg:
             m2.metric("Sales", by_type.get("eCom Sales", 0))
             m3.metric("Credit Notes", by_type.get("eCom Credit Note", 0))
             m4.metric("HSN rows", len(ar.rows))
+
+            _split = [v for v in ar.vouchers if v.vch_number.rstrip("/C")[-2:-1] == "-"]
+            _thr = str(active.b2cl_threshold)
+            if _split and _thr not in ("0", ""):
+                st.caption(f"🧾 {len(_split)} sub-voucher(s) created by the B2C-Large split "
+                           f"(inter-state vouchers kept under ₹{int(_thr):,} → filed as B2C "
+                           "Small, Table 7). Tune the threshold in **Customize Master**.")
 
             if ar.divergences or ar.hsn_issues:
                 st.warning(f"{len(ar.divergences)} new item(s), {len(ar.hsn_issues)} HSN issue(s) — "

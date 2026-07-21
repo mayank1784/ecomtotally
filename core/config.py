@@ -72,6 +72,11 @@ class Company:
     # month's GST return.
     voucher_date_policy: str = "report_month"        # or "order_date"
     return_date_policy: str = "cancel_return_date"   # or "order_date"
+    # Aggregated mode only: an inter-state aggregated voucher whose invoice value
+    # exceeds this is split into sub-vouchers below it, so Tally files them under
+    # B2C Small (Table 7), not B2C Large (Table 5). The B2CL limit is Rs 1,00,000
+    # (reduced from Rs 2,50,000). "0" disables the cap. Intra-state is never B2CL.
+    b2cl_threshold: str = "100000"
 
     @property
     def home_state(self) -> str:

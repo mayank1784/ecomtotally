@@ -98,18 +98,11 @@ def rollup_channel_state_rate(rows: list[AggRow]) -> dict[tuple[str, str, Decima
     return dict(out)
 
 
-def reconcile(
-    rows: list[AggRow],
-    aggregate_files: dict[str, str],       # channel -> aggregate file path
-    gstin: Optional[str] = None,
-) -> list[ReconRow]:
-    """Diff our (channel, state, rate) net totals against each platform's
-    aggregate file. Only channels with a supplied file are reconciled. Returns
-    every key on either side, most-divergent first."""
+def reconcile_maps(rows: list[AggRow], refs: dict[str, AggMap]) -> list[ReconRow]:
+    """Diff our (channel, state, rate) net totals against pre-built reference maps
+    (one per channel — from a raw GSTR report, a manual CSV, or Meesho auto).
+    Returns every key on either side, most-divergent first."""
     ours = rollup_channel_state_rate(rows)
-    refs: dict[str, AggMap] = {
-        ch: parse_aggregate(ch, path, gstin) for ch, path in aggregate_files.items()
-    }
     result: list[ReconRow] = []
     for channel, ref in refs.items():
         our_ch = {(s, rt): v for (c, s, rt), v in ours.items() if c == channel}
@@ -121,7 +114,20 @@ def reconcile(
                 continue                   # nothing on either side
             result.append(ReconRow(channel=channel, state=state, rate=rate,
                                     ours_value=ov, ref_value=rv))
-
     order = {"mismatch": 0, "missing_in_ref": 1, "missing_in_ours": 1, "ok": 2}
     result.sort(key=lambda r: (order.get(r.status, 3), r.channel, state_code(r.state), r.rate))
     return result
+
+
+def reconcile(
+    rows: list[AggRow],
+    aggregate_files: dict[str, str],       # channel -> aggregate file path
+    gstin: Optional[str] = None,
+) -> list[ReconRow]:
+    """Diff our (channel, state, rate) net totals against each platform's
+    aggregate file (manual CSV or raw GSTR report, auto-detected)."""
+    from core.parsers.aggregate_reports import build_reference
+    refs: dict[str, AggMap] = {
+        ch: build_reference(ch, path, gstin) for ch, path in aggregate_files.items()
+    }
+    return reconcile_maps(rows, refs)

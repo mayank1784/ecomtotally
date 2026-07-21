@@ -39,6 +39,7 @@ def company_from_dict(d: dict) -> Company:
         unit_uqc=d.get("unit_uqc", "NOS-NUMBERS"),
         voucher_date_policy=d.get("voucher_date_policy", "report_month"),
         return_date_policy=d.get("return_date_policy", "cancel_return_date"),
+        b2cl_threshold=d.get("b2cl_threshold", "100000"),
     )
 
 

@@ -20,10 +20,11 @@ tax is recomputed as ``round(net_taxable × rate)`` per slab by the existing
 
 from __future__ import annotations
 
+import dataclasses as dc
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import date
-from decimal import Decimal
+from decimal import Decimal, ROUND_CEILING
 from typing import Optional
 
 from core.config import Company
@@ -134,6 +135,10 @@ def build_aggregated_vouchers(
     period = period or _infer_period(lines)
     vdate = _period_bounds(period)[1] if period else date.today()
     yymm = f"{vdate.year % 100:02d}{vdate.month:02d}"
+    try:
+        threshold = Decimal(str(company.b2cl_threshold or "0"))
+    except Exception:  # noqa: BLE001
+        threshold = Decimal("0")
 
     # group rows by (channel, state); split each into positive / negative net.
     by_cs: dict[tuple, list[AggRow]] = defaultdict(list)
@@ -161,15 +166,45 @@ def build_aggregated_vouchers(
             line = _stock_line(r, company, mode)
             (pos if r.taxable >= 0 else neg).append(line)
 
-        if pos:
-            vouchers.append(_voucher(company, channel, company.voucher_types.sales,
-                                     base_no, vdate, state, mode, home, pos))
-        if neg:
-            vouchers.append(_voucher(company, channel, company.voucher_types.credit_note,
-                                     f"{base_no}/C", vdate, state, mode, home, neg))
+        _emit(vouchers, company, channel, company.voucher_types.sales, base_no,
+              vdate, state, mode, home, pos, threshold)
+        _emit(vouchers, company, channel, company.voucher_types.credit_note,
+              f"{base_no}/C", vdate, state, mode, home, neg, threshold)
 
     vouchers.sort(key=lambda v: (v.vch_type, v.channel, v.vch_number))
     return vouchers, rows
+
+
+def _split_lines(lines: list[InventoryLine], n: int) -> list[list[InventoryLine]]:
+    """Divide each line's taxable & qty into ``n`` parts that sum back exactly
+    (rounding remainder on the last part), so n sub-vouchers reproduce the total."""
+    parts: list[list[InventoryLine]] = [[] for _ in range(n)]
+    for ln in lines:
+        tx_each, qt_each = q2(ln.taxable / n), q2(ln.qty / n)
+        for i in range(n):
+            if i < n - 1:
+                tx, qt = tx_each, qt_each
+            else:
+                tx, qt = q2(ln.taxable - tx_each * (n - 1)), q2(ln.qty - qt_each * (n - 1))
+            parts[i].append(dc.replace(ln, taxable=tx, qty=qt))
+    return parts
+
+
+def _emit(vouchers, company, channel, vch_type, number, vdate, state, mode, home,
+          inv_lines, threshold: Decimal) -> None:
+    """Append the voucher, splitting an inter-state voucher into sub-vouchers each
+    below the B2C-Large threshold so Tally files them as B2C Small (Table 7)."""
+    if not inv_lines:
+        return
+    v = _voucher(company, channel, vch_type, number, vdate, state, mode, home, inv_lines)
+    inv_val = abs(v.invoice_total)
+    if mode != "interstate" or threshold <= 0 or inv_val <= threshold:
+        vouchers.append(v)
+        return
+    n = max(2, int((inv_val / threshold).to_integral_value(rounding=ROUND_CEILING)))
+    for i, part in enumerate(_split_lines(inv_lines, n), 1):
+        vouchers.append(_voucher(company, channel, vch_type, f"{number}-{i}",
+                                 vdate, state, mode, home, part))
 
 
 def _voucher(company, channel, vch_type, number, vdate, state, mode, home, inv_lines) -> Voucher:
