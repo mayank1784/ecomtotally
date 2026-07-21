@@ -98,6 +98,17 @@ CREATE TABLE IF NOT EXISTS hsn_rate (
     PRIMARY KEY (company_id, hsn)
 );
 
+-- Rate-specific HSN correction: when one HSN legitimately carried two rates, the
+-- user re-assigns the wrong-rate lines to their correct HSN. Applied to incoming
+-- lines matching (from_hsn, gst_rate) before validation, per company.
+CREATE TABLE IF NOT EXISTS hsn_rate_fix (
+    company_id TEXT NOT NULL,
+    from_hsn   TEXT NOT NULL,
+    gst_rate   TEXT NOT NULL,
+    to_hsn     TEXT NOT NULL,
+    PRIMARY KEY (company_id, from_hsn, gst_rate)
+);
+
 -- Flipkart Order Item ID -> HSN, learned from every Sales Report and kept so a
 -- cashback note for an order sold in an EARLIER month can still resolve its HSN.
 CREATE TABLE IF NOT EXISTS flipkart_item_hsn (

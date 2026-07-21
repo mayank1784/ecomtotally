@@ -77,6 +77,10 @@ class Company:
     # B2C Small (Table 7), not B2C Large (Table 5). The B2CL limit is Rs 1,00,000
     # (reduced from Rs 2,50,000). "0" disables the cap. Intra-state is never B2CL.
     b2cl_threshold: str = "100000"
+    # HSN reporting length the business files at: "6" (turnover >= Rs 5cr) or "4"
+    # (< Rs 5cr). Reports that mix lengths are normalised to this — 6-digit codes
+    # truncated to 4 when "4"; 4-digit codes mapped up to 6 (by the user) when "6".
+    hsn_digits: str = "6"
 
     @property
     def home_state(self) -> str:

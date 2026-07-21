@@ -18,7 +18,10 @@ from core.parsers.meesho import parse_meesho_sales, parse_meesho_returns
 from core.parsers.flipkart_sales import parse_flipkart_sales
 from core.parsers.flipkart_cashback import parse_flipkart_cashback, flipkart_item_hsn_map
 from core.master.item_master import ItemMaster, Divergence
-from core.validate.hsn import validate_hsn, load_remaps, apply_remaps, load_hsn_rates, HsnIssue
+from core.validate.hsn import (
+    validate_hsn, load_remaps, apply_remaps, load_hsn_rates, HsnIssue,
+    load_rate_fixes, apply_rate_fixes,
+)
 from core.transform.voucher_builder import build_vouchers, Voucher
 from core.transform.numbering import number_vouchers
 from core.validate.reconcile import check_invariants, summarize, Issue
@@ -94,7 +97,10 @@ class ProcessResult:
     @property
     def blocked(self) -> bool:
         """XML generation is blocked while unresolved item/HSN problems remain."""
-        return bool(self.divergences) or any(i.kind != "rate_vs_master" for i in self.hsn_issues)
+        # Only a wrong HSN *length* (hsn_format) truly blocks a GST filing; a
+        # multi-rate HSN is a warning (per-(HSN,rate) stock items are valid) the
+        # user resolves in Manage Data, and a rate-vs-master change is informational.
+        return bool(self.divergences) or any(i.kind == "hsn_format" for i in self.hsn_issues)
 
     def manage_invoices_table(self) -> list[dict]:
         """The reference tool's Manage-Data grid: Type | Invoice | Sales | Return
@@ -171,11 +177,13 @@ def process(
     # 2. apply remembered HSN conversions, then validate HSN + item divergence
     progress("Checking item master & HSN…")
     apply_remaps(lines, load_remaps(conn, company.company_id))
+    apply_rate_fixes(lines, load_rate_fixes(conn, company.company_id))
     im = ItemMaster(conn, company)
     if seed_new_items:
         im.auto_seed_new_items(lines)
     divergences = im.detect(lines)
-    hsn_issues = validate_hsn(lines, load_hsn_rates(conn, company.company_id))
+    hsn_issues = validate_hsn(lines, load_hsn_rates(conn, company.company_id),
+                              digits=int(company.hsn_digits or "6"))
 
     # 3. build vouchers, assign stable Tally invoice numbers + back-map, reconcile
     progress(f"Building {len(lines):,} lines into vouchers…")
@@ -222,7 +230,10 @@ class AggregateResult:
 
     @property
     def blocked(self) -> bool:
-        return bool(self.divergences) or any(i.kind != "rate_vs_master" for i in self.hsn_issues)
+        # Only a wrong HSN *length* (hsn_format) truly blocks a GST filing; a
+        # multi-rate HSN is a warning (per-(HSN,rate) stock items are valid) the
+        # user resolves in Manage Data, and a rate-vs-master change is informational.
+        return bool(self.divergences) or any(i.kind == "hsn_format" for i in self.hsn_issues)
 
     @property
     def recon_mismatches(self) -> list:
@@ -254,11 +265,13 @@ def process_aggregated(
 
     progress("Checking item master & HSN…")
     apply_remaps(lines, load_remaps(conn, company.company_id))
+    apply_rate_fixes(lines, load_rate_fixes(conn, company.company_id))
     im = ItemMaster(conn, company)
     if seed_new_items:
         im.auto_seed_new_items(lines)
     divergences = im.detect(lines)
-    hsn_issues = validate_hsn(lines, load_hsn_rates(conn, company.company_id))
+    hsn_issues = validate_hsn(lines, load_hsn_rates(conn, company.company_id),
+                              digits=int(company.hsn_digits or "6"))
 
     progress(f"Aggregating {len(lines):,} lines by state & HSN…")
     vouchers, rows = build_aggregated_vouchers(lines, company, period=period)

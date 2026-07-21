@@ -41,7 +41,8 @@ from core.detect import detect_file
 from core.pipeline import process, process_aggregated
 from core.validate.consolidated import VALUE_TOL
 from core.master.item_master import ItemMaster
-from core.validate.hsn import save_remap, save_hsn_rate, load_remaps
+from core.validate.hsn import (save_remap, save_hsn_rate, load_remaps,
+                               hsn_length_stats, truncate_remaps, save_rate_fix)
 from core.transform.voucher_builder import build_vouchers
 from core.tally.xml_writer import write_envelope
 from core.tally.masters import collect_masters
@@ -808,25 +809,70 @@ with tab_manage:
                 st.success("Items seeded into the master.")
                 st.rerun()
 
-        # HSN issues
+        # ---- HSN digit length (4 vs 6) — analyse the raw reports ----
+        _hdigits = int(active.hsn_digits or "6")
+        stats = hsn_length_stats(r.lines)
+        if stats:
+            with st.container(border=True):
+                st.markdown("##### HSN length")
+                st.caption("Distinct HSNs by length in these reports: "
+                           + " · ".join(f"**{n}** at {L}-digit" for L, n in sorted(stats.items()))
+                           + f"  —  currently filing at **{_hdigits}-digit**.")
+                if len(stats) > 1:
+                    st.warning("Your reports **mix 4- and 6-digit HSN**. Pick the length you "
+                               "file GST at — the reports are normalised to it.")
+                cc = st.columns([3, 1])
+                pick = cc[0].radio("File HSN at", ["6-digit", "4-digit"],
+                                   index=0 if _hdigits == 6 else 1, horizontal=True, key="hsndig")
+                target = 6 if pick.startswith("6") else 4
+                cc[0].caption("4-digit → 6-digit codes are truncated (last 2 dropped). "
+                              "6-digit → map any 4-digit codes to their 6-digit form below.")
+                if cc[1].button("Apply length", key="hsndig_apply"):
+                    save_company(conn, dc.replace(active, hsn_digits=str(target)))
+                    if target == 4:
+                        for frm, to in truncate_remaps(r.lines, 4).items():
+                            save_remap(conn, active.company_id, frm, to)
+                        st.success("Set to 4-digit — longer codes truncated.")
+                    run_process()
+                    st.rerun()
+
+        # ---- HSN issues: wrong length + one-HSN-many-rates ----
         if r.hsn_issues:
             st.markdown("##### HSN validation")
             for i, iss in enumerate(r.hsn_issues):
                 with st.container(border=True):
-                    cols = st.columns([3, 2, 2])
-                    cols[0].markdown(f"**{iss.hsn or '(blank)'}** · `{iss.kind}` — {iss.detail}")
-                    cols[0].caption(f"channel {iss.sample_channel} · rates {[float(x) for x in iss.rates]}")
+                    st.markdown(f"**{iss.hsn or '(blank)'}** · `{iss.kind}` — {iss.detail}")
+                    st.caption(f"channel {iss.sample_channel} · rates seen "
+                               f"{[float(x) for x in iss.rates]}%")
                     if iss.kind == "hsn_format":
-                        new = cols[1].text_input("6-digit HSN", key=f"hsn_{i}", max_chars=6)
-                        if cols[2].button("Convert & remember", key=f"cvt_{i}") and new:
+                        cols = st.columns([2, 1])
+                        new = cols[0].text_input(f"{_hdigits}-digit HSN", key=f"hsn_{i}", max_chars=6)
+                        if cols[1].button("Convert & remember", key=f"cvt_{i}") and new.strip():
                             save_remap(conn, active.company_id, iss.hsn, new.strip())
                             run_process()
                             st.rerun()
                     elif iss.kind == "multi_rate":
-                        pick = cols[1].selectbox("Canonical rate", [float(x) for x in iss.rates], key=f"rate_{i}")
-                        if cols[2].button("Set rate", key=f"setr_{i}"):
-                            save_hsn_rate(conn, active.company_id, iss.hsn, Decimal(str(pick)))
-                            st.info("Rate recorded. Restructure entries/items to this rate as needed.")
+                        st.caption("An HSN can hold only one GST rate. Keep the correct rate; "
+                                   "for a wrongly-mapped rate, give the **corrected HSN** for "
+                                   "those entries (they'll be re-assigned).")
+                        rates = [float(x) for x in iss.rates]
+                        correct = st.selectbox("Correct rate for this HSN", rates, key=f"cr_{i}")
+                        for j, rate in enumerate(rates):
+                            if rate == correct:
+                                continue
+                            st.text_input(f"Corrected HSN for the {rate}% entries",
+                                          key=f"rf_{i}_{j}", max_chars=6, placeholder="e.g. 392490")
+                        if st.button("Apply fix", key=f"mrf_{i}"):
+                            save_hsn_rate(conn, active.company_id, iss.hsn, Decimal(str(correct)))
+                            for j, rate in enumerate(rates):
+                                if rate == correct:
+                                    continue
+                                nh = (st.session_state.get(f"rf_{i}_{j}") or "").strip()
+                                if nh:
+                                    save_rate_fix(conn, active.company_id, iss.hsn,
+                                                  Decimal(str(rate)), nh)
+                            run_process()
+                            st.rerun()
 
         # Item master editors
         with st.expander("Update Stock Name / HSN (item master)"):
