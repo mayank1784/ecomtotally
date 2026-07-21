@@ -8,8 +8,20 @@ runOnSave = false
 [browser]
 gatherUsageStats = false
 
+# ecomSetu brand theme — light base, deep-navy sidebar, Tally-blue primary.
 [theme]
 base = "light"
+primaryColor = "#006EA6"
+backgroundColor = "#FFFFFF"
+secondaryBackgroundColor = "#F5F8FB"
+textColor = "#16222E"
+font = "Roboto, sans-serif"
+
+[theme.sidebar]
+backgroundColor = "#00385A"
+secondaryBackgroundColor = "#0A4A6E"
+textColor = "#DCE8F2"
+primaryColor = "#F2A900"
 
 [client]
 toolbarMode = "minimal"

@@ -47,7 +47,30 @@ from core.tally.xml_writer import write_envelope
 from core.tally.masters import collect_masters
 from core.store.exported import record_exported, export_log, exported_periods, delete_month
 
-st.set_page_config(page_title="Jainco Tally XML", page_icon="📒", layout="wide")
+from pathlib import Path
+ASSETS = Path(__file__).resolve().parent.parent / "assets"
+
+st.set_page_config(page_title="ecomSetu — Marketplace → Tally Prime",
+                   page_icon=str(ASSETS / "ecomsetu_mark.svg"), layout="wide")
+
+# ecomSetu brand layer: Roboto (offline-safe fallback), ledger-mono figures, and
+# quiet chrome. Colours come from the theme in .streamlit/config.toml so the
+# light/dark toggle keeps working — CSS here only sets fonts/shape, not palette.
+st.logo(str(ASSETS / "ecomsetu_logo.svg"), icon_image=str(ASSETS / "ecomsetu_mark.svg"))
+st.markdown("""
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Roboto:wght@400;500;700&family=Roboto+Mono:wght@400;500&display=swap');
+html, body, [data-testid="stAppViewContainer"], .stMarkdown, .stButton>button,
+input, select, textarea { font-family:'Roboto','Segoe UI',system-ui,-apple-system,Arial,sans-serif; }
+h1,h2,h3,h4 { font-weight:500 !important; letter-spacing:-.01em; }
+[data-testid="stMetricValue"], code, pre, .jtable td { font-family:'Roboto Mono',ui-monospace,'SF Mono',Menlo,monospace; }
+#MainMenu, footer, [data-testid="stDecoration"] { visibility:hidden; height:0; }
+.stButton>button { border-radius:9px; font-weight:500; }
+.mvnk-foot { color:#7A8894; font-size:12px; border-top:1px solid rgba(122,136,148,.25);
+  margin-top:26px; padding-top:12px; }
+.mvnk-foot b { color:inherit; }
+</style>
+""", unsafe_allow_html=True)
 
 PLATFORMS = [
     ("amazon_b2c", "Amazon MTR B2C", "csv"),
@@ -346,9 +369,22 @@ def get_or_link_company(conn, tally_name):
 
 def render_welcome():
     """Connection-first entry screen: connect to Tally, or work offline."""
-    st.title("📒 Jainco → Tally")
-    st.caption("Turn Amazon / Meesho / Flipkart reports into Tally vouchers. Start "
-               "by connecting to a running Tally, or work offline and download the XML.")
+    st.markdown("""
+    <div style="display:flex;align-items:center;gap:14px;margin:6px 0 2px">
+      <svg width="42" height="42" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+        <rect x="9" y="9" width="24" height="24" rx="5" fill="#006EA6"/>
+        <rect x="31" y="31" width="24" height="24" rx="5" fill="#F2A900"/>
+        <path d="M27 27 L37 37" stroke="#3591C4" stroke-width="5" stroke-linecap="round"/>
+      </svg>
+      <div style="font-size:40px;font-weight:500;letter-spacing:-.02em;line-height:1">
+        <span style="color:#7A8894;font-weight:400">ecom</span><span style="color:#006EA6">Setu</span>
+      </div>
+    </div>
+    """, unsafe_allow_html=True)
+    st.caption("**Marketplace sales into Tally Prime — automatically.**  ·  by MVNK Group · "
+               "Works with Tally Prime")
+    st.write("Turn Amazon / Meesho / Flipkart reports into Tally vouchers. Start "
+             "by connecting to a running Tally, or work offline and download the XML.")
     a, b = st.columns(2)
     with a:
         with st.container(border=True):
@@ -408,7 +444,7 @@ def show_table(rows, **_kw):
     df = pd.DataFrame(rows)
     html = df.to_html(index=False, escape=True, border=0)
     st.markdown(
-        f'<div style="overflow-x:auto;max-height:420px;overflow-y:auto">{html}</div>',
+        f'<div class="jtable" style="overflow-x:auto;max-height:420px;overflow-y:auto">{html}</div>',
         unsafe_allow_html=True,
     )
 
@@ -447,7 +483,8 @@ companies = list_companies(conn)
 
 # ---- sidebar: mode + active company -------------------------------------------
 with st.sidebar:
-    st.title("📒 Jainco → Tally")
+    # st.logo() renders the ecomSetu wordmark at the top of the sidebar.
+    st.caption("Marketplace → Tally Prime")
     if CONNECTED:
         st.success(f"🔌 Connected · {state['tally_host']}:{int(state['tally_port'])}")
     else:
@@ -514,6 +551,8 @@ with st.sidebar:
     state["period"] = f"{yy}-{mm[:2]}"
     st.divider()
     st.caption(f"DB: `{default_db_path()}`")
+    st.markdown('<div class="mvnk-foot"><b>ecomSetu</b> · a MVNK Group product<br>'
+                'Works with Tally Prime · v1.0</div>', unsafe_allow_html=True)
 
 
 active: Company | None = get_company(conn, state["active_company"]) if state["active_company"] else None

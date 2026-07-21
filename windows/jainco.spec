@@ -29,7 +29,7 @@ for pkg in ("streamlit", "pandas", "numpy", "pyarrow", "altair"):
 # Ship our own source tree so the Streamlit server can load it and import `core`,
 # plus the downloadable aggregate-report sample templates the app serves.
 datas += [("app", "app"), ("core", "core"), (".streamlit", ".streamlit"),
-          ("samples", "samples")]
+          ("samples", "samples"), ("assets", "assets")]
 
 a = Analysis(
     ["run_app.py"],
