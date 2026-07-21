@@ -14,7 +14,7 @@ import threading
 import time
 import webbrowser
 
-PORT = int(os.environ.get("JAINCO_PORT", "8501"))
+PORT = int(os.environ.get("ECOMSETU_PORT", "8501"))
 
 
 def _base_dir() -> str:

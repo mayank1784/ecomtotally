@@ -142,19 +142,19 @@ def connect(path: str | Path) -> sqlite3.Connection:
 def default_db_path() -> Path:
     """Where the persistent store lives.
 
-    - ``JAINCO_DB`` env var wins (explicit override).
+    - ``ECOMSETU_DB`` env var wins (explicit override).
     - On Windows (incl. a packaged app that may sit under Program Files) use a
-      user-writable folder: %LOCALAPPDATA%\\JaincoTally.
+      user-writable folder: %LOCALAPPDATA%\\ecomSetu.
     - In a source checkout, keep the repo-local ``data/`` dir for convenience.
     """
-    override = os.environ.get("JAINCO_DB")
+    override = os.environ.get("ECOMSETU_DB")
     if override:
         p = Path(override)
     elif os.name == "nt":
-        base = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "JaincoTally"
-        p = base / "jainco.db"
+        base = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "ecomSetu"
+        p = base / "ecomsetu.db"
     else:
         repo_data = Path(__file__).resolve().parent.parent.parent / "data"
-        p = (repo_data if repo_data.exists() else Path.home() / ".jainco-tally") / "jainco.db"
+        p = (repo_data if repo_data.exists() else Path.home() / ".ecomsetu") / "ecomsetu.db"
     p.parent.mkdir(parents=True, exist_ok=True)
     return p

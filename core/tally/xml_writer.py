@@ -190,7 +190,7 @@ def tally_remote_id(gstin: str, vch_type: str, vch_number: str) -> str:
     creation (a voucher's auto GUID is NOT matchable), so this is what makes
     re-import idempotent and 'clear a month' able to delete our own vouchers.
     Stable across runs: same (company, type, number) -> same id."""
-    return f"JAINCO|{gstin}|{vch_type}|{vch_number}"
+    return f"ecomSetu|{gstin}|{vch_type}|{vch_number}"
 
 
 def voucher_xml(v: Voucher, company: Company) -> str:

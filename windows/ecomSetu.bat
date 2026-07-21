@@ -1,5 +1,5 @@
 @echo off
-title Jainco Tally XML Generator
+title ecomSetu
 rem Launcher: double-click to run. First run installs components (one-time),
 rem then every run just starts the app and opens your browser.
 cd /d "%~dp0.."

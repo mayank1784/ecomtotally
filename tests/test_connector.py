@@ -68,9 +68,9 @@ def test_parse_vouchers_detail_and_delete_xml():
            "<VOUCHERTYPENAME>eCom Sales</VOUCHERTYPENAME></VOUCHER></ENVELOPE>")
     det = tc.parse_vouchers_detail(xml)
     assert len(det) == 1 and det[0]["masterid"] == "36509" and det[0]["number"] == "AMZ-17-2606"
-    det[0]["remoteid"] = "JAINCO|07X|eCom Sales|AMZ-17-2606"   # app stamps this
+    det[0]["remoteid"] = "ecomSetu|07X|eCom Sales|AMZ-17-2606"   # app stamps this
     dxml = tc.delete_vouchers_xml("Jain & Co", det)
-    assert 'REMOTEID="JAINCO|07X|eCom Sales|AMZ-17-2606"' in dxml
+    assert 'REMOTEID="ecomSetu|07X|eCom Sales|AMZ-17-2606"' in dxml
     assert 'ACTION="Delete"' in dxml and 'VCHTYPE="eCom Sales"' in dxml
     assert "<SVCURRENTCOMPANY>Jain &amp; Co</SVCURRENTCOMPANY>" in dxml
     assert "<TALLYREQUEST>Import Data</TALLYREQUEST>" in dxml

@@ -1,8 +1,10 @@
-# Jainco Tally XML Generator
+# ecomSetu — Marketplace → Tally Prime
 
-Local, single-user app that converts monthly marketplace reports (Amazon MTR B2C,
-Meesho TCS sales/returns, Flipkart Sales + Cash Back) into **Tally Prime 7 import
-XML**, per GSTIN. A self-hosted replacement for gsttool.in's "eCom to Tally".
+**ecomSetu** (a MVNK Group product · *Works with Tally Prime*) converts monthly
+marketplace reports (Amazon MTR B2C, Meesho TCS sales/returns, Flipkart Sales +
+Cash Back) into **Tally Prime vouchers**, per GSTIN — generate & download the
+import XML, or connect to a running Tally and import in one click. A self-hosted
+replacement for gsttool.in's "eCom to Tally".
 
 ## Stack
 Python 3.12 · pandas/openpyxl · SQLite · Streamlit. Managed with [`uv`](https://github.com/astral-sh/uv).

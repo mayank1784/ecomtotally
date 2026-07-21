@@ -1,4 +1,4 @@
-# PyInstaller spec — builds a standalone JaincoTally.exe (a folder in dist\).
+# PyInstaller spec — builds a standalone ecomSetu.exe (a folder in dist\).
 # Build ON WINDOWS with:  windows\build-exe.bat  (see windows\README.md)
 #
 # Streamlit needs its metadata + data files bundled, and our own source (app/,
@@ -46,8 +46,8 @@ pyz = PYZ(a.pure)
 exe = EXE(
     pyz, a.scripts, [],
     exclude_binaries=True,
-    name="JaincoTally",
+    name="ecomSetu",
     console=True,          # shows the server log; also keeps the process alive
     icon=None,
 )
-coll = COLLECT(exe, a.binaries, a.datas, name="JaincoTally")
+coll = COLLECT(exe, a.binaries, a.datas, name="ecomSetu")

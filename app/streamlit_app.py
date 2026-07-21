@@ -1,4 +1,4 @@
-"""Jainco Tally XML Generator — local dashboard (§10).
+"""ecomSetu — Marketplace → Tally Prime dashboard (§10).
 
 Mirrors the reference tool's 5-tab flow:
   Tally Company -> Import Data -> Manage Data -> Customize Master -> Reconciliation
@@ -57,9 +57,13 @@ st.set_page_config(page_title="ecomSetu — Marketplace → Tally Prime",
 # quiet chrome. Colours come from the theme in .streamlit/config.toml so the
 # light/dark toggle keeps working — CSS here only sets fonts/shape, not palette.
 st.logo(str(ASSETS / "ecomsetu_logo.svg"), icon_image=str(ASSETS / "ecomsetu_mark.svg"))
+# Roboto is bundled as data-URI @font-face (assets/fonts.css) so it renders
+# identically with no internet; fall back to a system sans if the file is absent.
+_fonts = ASSETS / "fonts.css"
+if _fonts.exists():
+    st.markdown(f"<style>{_fonts.read_text(encoding='utf-8')}</style>", unsafe_allow_html=True)
 st.markdown("""
 <style>
-@import url('https://fonts.googleapis.com/css2?family=Roboto:wght@400;500;700&family=Roboto+Mono:wght@400;500&display=swap');
 html, body, [data-testid="stAppViewContainer"], .stMarkdown, .stButton>button,
 input, select, textarea { font-family:'Roboto','Segoe UI',system-ui,-apple-system,Arial,sans-serif; }
 h1,h2,h3,h4 { font-weight:500 !important; letter-spacing:-.01em; }
@@ -724,7 +728,7 @@ with tab_import:
                 if up is not None:
                     prev = state["uploads"].get(rt)
                     if not prev or prev.get("file_id") != up.file_id:
-                        tmp = os.path.join(tempfile.gettempdir(), f"jainco_{rt}_{up.name}")
+                        tmp = os.path.join(tempfile.gettempdir(), f"ecomsetu_{rt}_{up.name}")
                         with open(tmp, "wb") as f:
                             f.write(up.getbuffer())
                         det = detect_file(tmp)
@@ -990,7 +994,7 @@ with tab_agg:
                 if au is not None:
                     prev = state["aggregate_uploads"].get(ch)
                     if not prev or prev.get("file_id") != au.file_id:
-                        tmp = os.path.join(tempfile.gettempdir(), f"jainco_agg_{ch}_{au.name}")
+                        tmp = os.path.join(tempfile.gettempdir(), f"ecomsetu_agg_{ch}_{au.name}")
                         with open(tmp, "wb") as f:
                             f.write(au.getbuffer())
                         state["aggregate_uploads"][ch] = dict(path=tmp, name=au.name, file_id=au.file_id)
@@ -1190,7 +1194,7 @@ with tab_hist:
                 st.code("\n".join(errs[-20:]), language="text")
             st.code("\n".join(lines[-200:]), language="text")
             st.download_button("⬇ Download full log", "\n".join(lines).encode(),
-                               file_name="jainco.log", mime="text/plain")
+                               file_name="ecomsetu.log", mime="text/plain")
         else:
             st.caption("No logs yet.")
 

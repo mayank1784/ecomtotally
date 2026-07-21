@@ -1,7 +1,7 @@
 """Structured, persistent logging so any step (parse, build, import) leaves a
 trail that can be inspected after the fact.
 
-Logs go to a rotating file next to the database (``<db dir>/logs/jainco.log``),
+Logs go to a rotating file next to the database (``<db dir>/logs/ecomsetu.log``),
 survive restarts, and are readable from the UI. Every event is one line:
 ``<ts> <LEVEL> <event> k=v k=v``.
 """
@@ -25,14 +25,14 @@ def log_dir() -> Path:
 
 
 def log_path() -> Path:
-    return log_dir() / "jainco.log"
+    return log_dir() / "ecomsetu.log"
 
 
 def get_logger() -> logging.Logger:
     global _LOGGER
     if _LOGGER is not None:
         return _LOGGER
-    lg = logging.getLogger("jainco")
+    lg = logging.getLogger("ecomsetu")
     lg.setLevel(logging.INFO)
     lg.propagate = False
     if not lg.handlers:

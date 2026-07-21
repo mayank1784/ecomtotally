@@ -1,7 +1,7 @@
 [project]
-name = "jainco-tally"
-version = "0.1.0"
-description = "Local Tally Prime 7 import-XML generator for Jainco Decor marketplace reports (Amazon / Meesho / Flipkart), per GSTIN."
+name = "ecomsetu"
+version = "1.0.0"
+description = "ecomSetu (a MVNK Group product) — turns Amazon / Meesho / Flipkart marketplace reports into Tally Prime vouchers, per GSTIN, with reconciliation and one-click import. Works with Tally Prime."
 requires-python = ">=3.12"
 dependencies = [
     "pandas>=2.2",
