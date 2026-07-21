@@ -457,6 +457,23 @@ def money(x) -> str:
     return f"₹{Decimal(x):,.2f}"
 
 
+def amt(x) -> str:
+    """Human-readable rupee amount with thousands separators (never scientific)."""
+    if x is None:
+        return "—"
+    return f"{float(x):,.2f}"
+
+
+def delta(x) -> str:
+    """UI-friendly signed difference: near-zero collapses to 0.00, else ±N,NNN.NN."""
+    if x is None:
+        return "—"
+    v = float(x)
+    if abs(v) < 0.005:
+        return "0.00"
+    return f"{v:+,.2f}"
+
+
 def ss():
     s = st.session_state
     s.setdefault("active_company", None)
@@ -1050,26 +1067,43 @@ with tab_agg:
                 show_table([{
                     "Platform": s.channel,
                     "Status": "✅ ok" if s.status == "ok" else "⚠️ off",
-                    "Ours (month total)": float(s.ours_total),
-                    "Aggregate total": float(s.ref_total),
-                    "Δ total": float(s.total_diff),
+                    "Ours (month total ₹)": amt(s.ours_total),
+                    "Aggregate total ₹": amt(s.ref_total),
+                    "Δ total ₹": delta(s.total_diff),
                     "Rows": s.n_rows, "Row mismatches": s.n_mismatch,
                 } for s in sums], hide_index=True, use_container_width=True)
 
                 mism = ar.recon_mismatches
                 if not mism:
                     st.success(f"✅ All {len(ar.recon)} (platform, state, rate) rows match "
-                               f"within Rs {float(VALUE_TOL):.0f}.")
+                               f"within ₹{float(VALUE_TOL):.0f}.")
                 else:
                     st.error(f"⚠️ {len(mism)} (platform, state, rate) row discrepancy(ies) "
                              "— shown first:")
+
+                _STAT = {"ok": "✅ ok", "mismatch": "⚠️ mismatch",
+                         "missing_in_ref": "◑ only in ours", "missing_in_ours": "◐ only in report"}
                 show_table([{
-                    "Platform": r.channel, "State": r.state, "Rate %": float(r.rate),
-                    "Status": r.status,
-                    "Ours (taxable)": float(r.ours_value),
-                    "Aggregate": None if r.ref_value is None else float(r.ref_value),
-                    "Δ": None if r.value_diff is None else float(r.value_diff),
+                    "Platform": r.channel, "State": r.state, "Rate %": f"{float(r.rate):g}",
+                    "Status": _STAT.get(r.status, r.status),
+                    "Ours (taxable ₹)": amt(r.ours_value),
+                    "Aggregate ₹": amt(r.ref_value),
+                    "Δ ₹": delta(r.value_diff),
                 } for r in ar.recon[:2000]], hide_index=True, use_container_width=True)
+
+                # Full table for manual reconciliation in Excel (raw 2-dp numbers).
+                import csv as _csv, io as _io
+                _buf = _io.StringIO(); _w = _csv.writer(_buf)
+                _w.writerow(["Platform", "State", "Rate%", "Status",
+                             "Ours_taxable", "Aggregate", "Delta"])
+                for r in ar.recon:
+                    _w.writerow([r.channel, r.state, f"{float(r.rate):g}", r.status,
+                                 f"{float(r.ours_value):.2f}",
+                                 "" if r.ref_value is None else f"{float(r.ref_value):.2f}",
+                                 "" if r.value_diff is None else f"{float(r.value_diff):.2f}"])
+                st.download_button("⬇ Download reconciliation (CSV)", _buf.getvalue().encode(),
+                                   file_name=f"reconciliation_{state['period']}.csv",
+                                   mime="text/csv", key="recon_dl")
             else:
                 st.info("Upload one or more aggregate reports above to check for discrepancies.")
 
@@ -1077,8 +1111,8 @@ with tab_agg:
             with st.expander(f"Aggregated rows ({len(ar.rows)}) — per (platform, state, HSN)"):
                 show_table([{
                     "Platform": r.channel, "State": r.state, "HSN": r.hsn,
-                    "Rate %": float(r.rate), "Net qty": float(r.qty),
-                    "Net value": float(r.taxable), "Tax": float(r.tax),
+                    "Rate %": f"{float(r.rate):g}", "Net qty": f"{float(r.qty):,.0f}",
+                    "Net value ₹": amt(r.taxable), "Tax ₹": amt(r.tax),
                     "Cashback?": "Y" if r.has_cashback else "",
                 } for r in ar.rows[:2000]], hide_index=True, use_container_width=True)
 
