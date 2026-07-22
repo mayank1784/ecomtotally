@@ -1,8 +1,11 @@
 """ecomSetu — Marketplace → Tally Prime dashboard (§10).
 
-Mirrors the reference tool's 5-tab flow:
-  Tally Company -> Import Data -> Manage Data -> Customize Master -> Reconciliation
-  -> Generate XML  (+ History).
+Step-wizard flow (a nav bar + a "Next →" button on each step), focused on the
+aggregated state-wise vouchers:
+  Company -> Import Data -> Manage Data -> Aggregate + Reconcile
+  -> Customize Master -> Tally Connect -> History.
+Reconciliation is folded into the Aggregate step; the per-invoice "Generate XML"
+flow is retired for now.
 
 Thin UI over `core/`. Run:  .venv/bin/streamlit run app/streamlit_app.py
 """
@@ -491,6 +494,7 @@ def ss():
     s.setdefault("_masters_cache", None)      # {key, em} cached existing masters
     s.setdefault("hsn_corrections", None)     # session HSN fixes (not persisted; may differ monthly)
     s.setdefault("hsn_accepted_multirate", set())   # multi-rate HSNs the user chose to keep
+    s.setdefault("step", "company")                 # current wizard step (see STEPS)
     return s
 
 
@@ -640,15 +644,90 @@ def _flag_parse_errors(result):
                  f"uploaded the right file. ({msg})")
 
 
-(tab_co, tab_import, tab_manage, tab_custom, tab_recon, tab_agg,
- tab_gen, tab_conn, tab_hist) = st.tabs(
-    ["🏢 Tally Company", "📥 Import Data", "🛠 Manage Data",
-     "⚙️ Customize Master", "✅ Reconciliation", "🧮 Aggregated (state-wise)",
-     "📤 Generate XML", "🔌 Tally Connect", "🕘 History"]
-)
+# ---- Wizard navigation ---------------------------------------------------------
+# The old tab strip is replaced by a step flow: a nav bar plus a "Next →" button at
+# the top of each step, so users move forward without hunting for the right tab.
+# We're focusing on the aggregated (state-wise) flow, so Reconciliation is folded
+# into the Aggregate step and the per-invoice "Generate XML" tab is retired.
+STEPS = [
+    ("company",   "🏢 Company"),
+    ("import",    "📥 Import Data"),
+    ("manage",    "🛠 Manage Data"),
+    ("aggregate", "🧮 Aggregate + Reconcile"),
+    ("customize", "⚙️ Customize Master"),
+    ("connect",   "🔌 Tally Connect"),
+    ("history",   "🕘 History"),
+]
+_STEP_LABEL = dict(STEPS)
+_STEP_IDS = [s for s, _ in STEPS]
+
+
+def _set_step(step_id):
+    state["step"] = step_id
+
+
+def nav_bar():
+    cols = st.columns(len(STEPS))
+    for (sid, label), col in zip(STEPS, cols):
+        col.button(label, key=f"nav_{sid}", use_container_width=True,
+                   type="primary" if state["step"] == sid else "secondary",
+                   on_click=_set_step, args=(sid,))
+
+
+def next_step_button():
+    """A 'Next →' button at the top of a step that advances to the following one."""
+    i = _STEP_IDS.index(state["step"])
+    if i + 1 < len(_STEP_IDS):
+        nxt = _STEP_IDS[i + 1]
+        st.button(f"Next  →  {_STEP_LABEL[nxt]}", key=f"nextbtn_{state['step']}",
+                  type="primary", on_click=_set_step, args=(nxt,))
+
+
+# Where each marketplace's report lives — shown inline so users don't have to
+# remember the menu paths. "import" = the raw per-order reports; "aggregate" =
+# the GSTR-ready summary reports used to reconcile.
+REPORT_HELP = {
+    "import": [
+        ("Amazon — MTR B2C (CSV)",
+         "Menu → Reports → **Manage Taxes** → **GST Monthly Reports** → set "
+         "*Include Transactions* = **B2C** → pick the month & year → **Download** "
+         "the ZIP → unzip → upload the **CSV**."),
+        ("Meesho — TCS Sales & Returns (XLSX)",
+         "Menu → **Payments** → **Download** tab (top) → **GST Report** → pick the "
+         "month & year → **Download** → unzip → upload **tcs_sales** and "
+         "**tcs_sales_return**."),
+        ("Flipkart — Sales report (XLSX)",
+         "Menu → **Reports** → **Request New Report** → **Tax Reports** → **Sales "
+         "Report** → pick the month & year → **Download**."),
+    ],
+    "aggregate": [
+        ("Amazon — GST Ready-to-File (XLSX)",
+         "Menu → Reports → **Manage Taxes** → **GST Ready-to-File Reports** → pick "
+         "the month & year → **Download** the ZIP → unzip → upload the **XLSX**."),
+        ("Flipkart — GSTR return report (XLSX)",
+         "Menu → **Reports** → **Request New Report** → **Tax Reports** → **GSTR "
+         "Return Report** → pick the month & year → **Download**."),
+        ("Meesho — nothing to upload",
+         "No file needed — the Meesho aggregate is built automatically from the "
+         "TCS Sales/Returns files you uploaded in **Import Data**."),
+    ],
+}
+
+
+def report_download_help(mode: str):
+    """Collapsible 'where to download each report' guide (import vs aggregate)."""
+    with st.expander("📖 Where do I download these reports?", expanded=False):
+        for title, body in REPORT_HELP[mode]:
+            st.markdown(f"**{title}**  \n{body}")
+
+
+nav_bar()
+st.divider()
+step = state["step"]
 
 # ============================ TALLY COMPANY ===================================
-with tab_co:
+if step == "company":
+    next_step_button()
     st.subheader("Companies")
     if CONNECTED:
         # Connected: show ONLY the companies open in Tally (not seeded/app defaults).
@@ -732,17 +811,21 @@ with tab_co:
                     st.rerun()
 
 # ============================ IMPORT DATA =====================================
-with tab_import:
+if step == "import":
+    next_step_button()
     st.subheader("Import per-platform reports")
     if not active:
         st.info("Select a company in the sidebar.")
     else:
         st.caption(f"Rows are filtered to **{active.gstin or 'all GSTINs'}** for "
                    f"*{active.tally_name}*. File type is detected by columns, not name.")
-        for rt, label, kind in PLATFORMS:
-            with st.container(border=True):
-                c1, c2 = st.columns([3, 2])
-                up = c1.file_uploader(label, type=[kind], key=f"up_{rt}")
+        report_download_help("import")
+        # A 2-column grid — the four uploaders sit side by side instead of stacking
+        # into one long scroll.
+        cells = st.columns(2)
+        for i, (rt, label, kind) in enumerate(PLATFORMS):
+            with cells[i % 2].container(border=True):
+                up = st.file_uploader(label, type=[kind], key=f"up_{rt}")
                 # Only save + detect when a NEW file arrives — file_uploader returns
                 # the same object on every rerun, so re-parsing here would re-read
                 # all reports on any unrelated widget change (e.g. editing Period),
@@ -762,13 +845,13 @@ with tab_import:
                 u = state["uploads"].get(rt)
                 if u:
                     ok = (u["detected"] == rt)
-                    c2.metric("Status", "SUCCESS ✓" if ok else "TYPE MISMATCH ⚠")
-                    c2.caption(f"`{u['name']}` · detected **{u['detected']}**")
+                    st.caption(("✅ SUCCESS" if ok else "⚠ TYPE MISMATCH")
+                               + f" · `{u['name']}` · detected **{u['detected']}**")
                     gl = ", ".join(u["gstins"]) or "—"
-                    c2.caption(f"Seller GSTINs in file: {gl}")
+                    st.caption(f"Seller GSTINs in file: {gl}")
                     if active.gstin and active.gstin not in u["gstins"]:
-                        c2.warning("Selected GSTIN not present in this file.")
-                    if c2.button("Remove", key=f"rm_{rt}"):
+                        st.warning("Selected GSTIN not present in this file.")
+                    if st.button("Remove", key=f"rm_{rt}"):
                         state["uploads"].pop(rt, None)
                         st.rerun()
         st.divider()
@@ -780,10 +863,11 @@ with tab_import:
             c = r.summary.get("count", 0)
             st.success(f"✓ Processed **{c:,}** vouchers. "
                        f"{len(r.divergences)} new item(s), {len(r.hsn_issues)} HSN issue(s). "
-                       "Review in **Manage Data**, generate in **Generate XML**.")
+                       "Review in **Manage Data**, then build in **Aggregate + Reconcile**.")
 
 # ============================ MANAGE DATA =====================================
-with tab_manage:
+if step == "manage":
+    next_step_button()
     st.subheader("Manage Data — review & fix before generating")
     r = state["result"]
     if not r:
@@ -806,19 +890,6 @@ with tab_manage:
         c1.metric("New items", len(r.divergences))
         c2.metric("HSN to review", len(fmt_issues) + len(mr_open))
         c3.metric("Already exported (dupes)", r.dup_exported)
-
-        # New items
-        if r.divergences:
-            st.markdown("##### New / changed items — confirm to remember")
-            show_table([{
-                "kind": d.kind, "item": d.stock_name, "HSN": d.report_hsn,
-                "rate": float(d.report_rate),
-                "was": f"{d.master_hsn or ''} @{d.master_rate or ''}",
-            } for d in r.divergences], use_container_width=True, hide_index=True)
-            if st.button("✔ Confirm all new items (remember for future months)"):
-                run_process(seed=True)
-                st.success("Items seeded into the master.")
-                st.rerun()
 
         # ---- HSN check — ONE compact form; only shows what still needs a decision ----
         _hdigits = int(active.hsn_digits or "6")
@@ -877,6 +948,19 @@ with tab_manage:
         elif mr_all:
             st.caption(f"✅ HSN OK — {len(mr_all)} HSN(s) legitimately carry two rates (kept).")
 
+        # ---- New / changed items — confirm to remember (after the HSN check) ----
+        if r.divergences:
+            st.markdown("##### New / changed items — confirm to remember")
+            show_table([{
+                "kind": d.kind, "item": d.stock_name, "HSN": d.report_hsn,
+                "rate": float(d.report_rate),
+                "was": f"{d.master_hsn or ''} @{d.master_rate or ''}",
+            } for d in r.divergences], use_container_width=True, hide_index=True)
+            if st.button("✔ Confirm all new items (remember for future months)"):
+                run_process(seed=True)
+                st.success("Items seeded into the master.")
+                st.rerun()
+
         # Item master editors
         with st.expander("Update Stock Name / HSN (item master)"):
             im = ItemMaster(conn, active)
@@ -891,12 +975,14 @@ with tab_manage:
                          use_container_width=True, hide_index=True, height=240)
 
         if r.blocked:
-            st.warning("⚠️ Unresolved item/HSN issues remain — resolve above, or override on the Generate tab.")
+            st.warning("⚠️ Unresolved item/HSN issues remain — resolve above, or override "
+                       "in **Aggregate + Reconcile**.")
         else:
-            st.success("✅ All items resolved — ready to generate.")
+            st.success("✅ All items resolved — ready to build in **Aggregate + Reconcile**.")
 
 # ============================ CUSTOMIZE MASTER ================================
-with tab_custom:
+if step == "customize":
+    next_step_button()
     st.subheader("Customize Master — names, toggles & policies (per company)")
     if not active:
         st.info("Select a company.")
@@ -963,77 +1049,10 @@ with tab_custom:
                 save_company(conn, nc)
                 st.success("Saved. Re-process to apply.")
 
-# ============================ RECONCILIATION ==================================
-with tab_recon:
-    st.subheader("Reconciliation — safe to generate when green")
-    r = state["result"]
-    if not r:
-        st.info("Process files first.")
-    else:
-        from collections import Counter
-        s = r.summary
-        c = st.columns(4)
-        c[0].metric("Vouchers", s["count"])
-        c[1].metric("New (not yet exported)", len(r.new_vouchers))
-        c[2].metric("Invariant issues", len(r.invariant_issues))
-        c[3].metric("Taxable total", money(s["taxable_total"]))
-        st.markdown("**Voucher types**")
-        show_table([{"type": k, "count": v} for k, v in s["by_type"].items()],
-                     hide_index=True, use_container_width=True)
-        checks = [
-            ("Duplicate voucher numbers (per type)",
-             sum(1 for i in r.invariant_issues if i.kind == "duplicate_number") == 0),
-            ("GST mode correctness (no local+IGST / interstate+CGST)",
-             not any(i.kind in ("local_with_igst", "interstate_with_cgst_sgst") for i in r.invariant_issues)),
-            ("Every voucher balances", not any(i.kind == "imbalance" for i in r.invariant_issues)),
-            ("Tax present where taxable", not any(i.kind == "taxable_no_tax" for i in r.invariant_issues)),
-            ("Item/HSN queue clear", not r.blocked),
-            ("Idempotent (no already-exported)", r.dup_exported == 0),
-            ("Cashback HSN resolved (no missing original)",
-             getattr(r, "cashback_hsn_unresolved", 0) == 0),
-        ]
-        for label, ok in checks:
-            st.markdown(f"{'✅' if ok else '❌'} {label}")
-        if getattr(r, "cashback_hsn_unresolved", 0):
-            st.warning(
-                f"🏷️ {r.cashback_hsn_unresolved} cashback note(s) reference an order "
-                f"not seen in any Sales Report, so their HSN couldn't be resolved. "
-                f"Upload that order's original Flipkart Sales Report (any month) and "
-                f"re-process — the HSN is remembered across months."
-            )
-
-        # Date-window check (§8): vouchers dated outside the filing month land in
-        # a different GST period. With report_month policy they're clamped in.
-        try:
-            yr, mo = (int(x) for x in state["period"].split("-"))
-            from datetime import date as _d
-            start = _d(yr, mo, 1)
-            end = _d(yr + (mo == 12), (mo % 12) + 1, 1)
-            outside = [v for v in r.vouchers if not (start <= v.date < end)]
-        except Exception:
-            outside = []
-        if outside:
-            st.warning(
-                f"🗓️ {len(outside)} voucher(s) fall **outside {state['period']}** "
-                f"(order/return dates from another month). They'd post to that "
-                f"month's GST return. Set **Voucher date = report_month** in "
-                f"Customize Master to pull them into {state['period']}, or confirm "
-                f"with your CA. (Policy now: `{active.voucher_date_policy}`.)"
-            )
-            with st.expander(f"{len(outside)} out-of-period voucher(s)"):
-                show_table([dict(number=v.vch_number, type=v.vch_type, date=str(v.date),
-                                 channel=v.channel) for v in outside[:500]])
-        else:
-            st.markdown(f"✅ All vouchers dated within {state['period']}")
-
-        if r.invariant_issues:
-            with st.expander(f"{len(r.invariant_issues)} invariant issue(s)"):
-                show_table([dict(number=i.vch_number, type=i.vch_type, kind=i.kind, detail=i.detail)
-                              for i in r.invariant_issues[:500]], hide_index=True, use_container_width=True)
-
-# ==================== AGGREGATED (STATE-WISE) =================================
-with tab_agg:
-    st.subheader("Aggregated state-wise vouchers")
+# ==================== AGGREGATE + RECONCILE (STATE-WISE) ======================
+if step == "aggregate":
+    next_step_button()
+    st.subheader("Aggregate + Reconcile — state-wise vouchers")
     st.caption("One consolidated voucher per **(platform, state)** for the month: "
                "every HSN's sales, returns and Flipkart cashback are netted (plus/minus) "
                "into a single stock line, tax recomputed as round(net × rate). "
@@ -1050,6 +1069,7 @@ with tab_agg:
                        "automatically (B2C only, filtered to this GSTIN). A hand-built "
                        "(state, rate) CSV also works. **Meesho needs no file — it's "
                        "auto-built from the TCS files you already uploaded.**")
+            report_download_help("aggregate")
 
             # Sample templates for the manual-CSV alternative.
             st.caption("📄 Manual-CSV templates (if you prefer to build them yourself):")
@@ -1107,6 +1127,39 @@ with tab_agg:
             if ar.divergences or ar.hsn_issues:
                 st.warning(f"{len(ar.divergences)} new item(s), {len(ar.hsn_issues)} HSN issue(s) — "
                            "resolve in **Manage Data** (or use *Build + auto-seed*).")
+
+            # ---- health checks (folded-in reconciliation) — safe when all green ----
+            _ii = ar.invariant_issues
+            checks = [
+                ("Duplicate voucher numbers (per type)",
+                 not any(i.kind == "duplicate_number" for i in _ii)),
+                ("GST mode correctness (no local+IGST / interstate+CGST)",
+                 not any(i.kind in ("local_with_igst", "interstate_with_cgst_sgst") for i in _ii)),
+                ("Every voucher balances", not any(i.kind == "imbalance" for i in _ii)),
+                ("Tax present where taxable", not any(i.kind == "taxable_no_tax" for i in _ii)),
+                ("Item / HSN queue clear", not ar.blocked),
+            ]
+            st.markdown("##### Health checks — safe to generate when all green")
+            st.markdown("  \n".join(f"{'✅' if ok else '❌'} {label}" for label, ok in checks))
+
+            # Date-window check (§8): vouchers dated outside the filing month post to a
+            # different GST period.
+            try:
+                yr, mo = (int(x) for x in state["period"].split("-"))
+                from datetime import date as _d
+                _start = _d(yr, mo, 1)
+                _end = _d(yr + (mo == 12), (mo % 12) + 1, 1)
+                outside = [v for v in ar.vouchers if not (_start <= v.date < _end)]
+            except Exception:
+                outside = []
+            if outside:
+                st.warning(
+                    f"🗓️ {len(outside)} voucher(s) fall **outside {state['period']}** "
+                    "(dates from another month). Set **Voucher date = report_month** in "
+                    "**Customize Master** to pull them in, or confirm with your CA."
+                )
+            else:
+                st.caption(f"✅ All vouchers dated within {state['period']}.")
 
             # ---- reconciliation vs aggregate reports ----
             if state["aggregate_uploads"]:
@@ -1201,48 +1254,9 @@ with tab_agg:
             if CONNECTED and can:
                 import_to_tally(active, ar.vouchers, state["period"], key="imp_agg")
 
-# ============================ GENERATE ========================================
-with tab_gen:
-    st.subheader("Generate combined Tally XML")
-    if active:
-        voucher_type_setup(active, key="vt_setup_gen")
-        st.divider()
-    r = state["result"]
-    if not r or not active:
-        st.info("Process files first.")
-    else:
-        _hsn_block = any(i.kind == "hsn_format" for i in r.hsn_issues)
-        include_masters = st.checkbox("Include new masters (ledgers / units / stock items)", True)
-        only_new = st.checkbox("Only new vouchers (skip already-exported)", True)
-        override = st.checkbox("Override — generate despite unresolved item issues",
-                               not r.blocked, disabled=_hsn_block)
-        vouchers = r.new_vouchers if only_new else r.vouchers
-        st.write(f"Will write **{len(vouchers)}** vouchers for **{active.tally_name}** "
-                 f"(`{active.gstin}`), period {state['period']}.")
-        # Wrong-length HSN is a hard gate (no override); other issues can be overridden.
-        can = (not _hsn_block) and ((not r.blocked) or override)
-        if _hsn_block:
-            st.error("⛔ Fix the flagged **wrong-length HSN** codes in **Manage Data → HSN "
-                     "check** before generating — GSTR-1 needs the correct HSN length.")
-        elif not can:
-            st.error("Blocked by unresolved item issues (see Manage Data). Tick override to force.")
-        if st.button("📤 Generate XML", type="primary", disabled=not can or not vouchers):
-            masters = collect_masters(vouchers, active) if include_masters else ""
-            fname = f"{active.tally_name.replace(' ', '_')}_{active.gstin}_{state['period']}.xml"
-            out_path = os.path.join(tempfile.gettempdir(), fname)
-            with open(out_path, "w", encoding="utf-8") as f:
-                write_envelope(f, active, vouchers, masters)
-            record_exported(conn, active.company_id, vouchers, state["period"])
-            with open(out_path, "rb") as f:
-                st.download_button("⬇ Download " + fname, f, file_name=fname, mime="application/xml")
-            st.success(f"Generated {len(vouchers)} vouchers → recorded in export log.")
-        # Connected? push straight into Tally (creates only the missing masters).
-        if CONNECTED and can:
-            import_to_tally(active, vouchers, state["period"], key="imp_gen",
-                            include_masters=include_masters)
-
 # ============================ TALLY CONNECT ===================================
-with tab_conn:
+if step == "connect":
+    next_step_button()
     st.subheader("Tally Connect — import straight into a running Tally")
     st.caption("Enable Tally's HTTP server once: **Gateway of Tally → F1 Help → "
                "Settings → Connectivity → 'TallyPrime acts as Server', port 9000**. "
@@ -1289,7 +1303,7 @@ with tab_conn:
                 st.rerun()
 
 # ============================ HISTORY =========================================
-with tab_hist:
+if step == "history":
     st.subheader("Export history & audit")
 
     # ---- Application logs (this session; dated folders, auto-pruned) ----
