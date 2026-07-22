@@ -43,6 +43,34 @@ def test_validate_hsn_length_and_multirate():
     assert any(i.kind == "multi_rate" and i.rates == [Decimal("5"), Decimal("18")] for i in mr)
 
 
+def test_pipeline_hsn_overrides_are_session_only():
+    """process()'s _apply_hsn applies session corrections WITHOUT touching the DB."""
+    from core.pipeline import _apply_hsn
+    from core.store.companies import seed_defaults, get_company
+    from core.validate.hsn import load_remaps, load_rate_fixes
+    conn = connect(":memory:"); seed_defaults(conn)
+    c = get_company(conn, "jain_delhi")
+    lines = [_ln("4016", "5"), _ln("6304", "5"), _ln("6304", "18")]
+    corr = {"remaps": {"4016": "401699"},
+            "rate_fixes": {("6304", str(Decimal("18").normalize())): "630499"}}
+    digits = _apply_hsn(c, lines, conn, corr)
+    assert digits == 6
+    assert lines[0].hsn == "401699"                 # 4-digit mapped up
+    assert lines[1].hsn == "6304" and lines[2].hsn == "630499"   # only 18% reassigned
+    assert load_remaps(conn, "jain_delhi") == {} and load_rate_fixes(conn, "jain_delhi") == {}
+
+
+def test_apply_hsn_4digit_truncates():
+    from core.pipeline import _apply_hsn
+    import dataclasses as dcx
+    from core.store.companies import seed_defaults, get_company
+    conn = connect(":memory:"); seed_defaults(conn)
+    c = dcx.replace(get_company(conn, "jain_delhi"), hsn_digits="4")
+    lines = [_ln("630419", "5"), _ln("6304", "5")]
+    assert _apply_hsn(c, lines, conn, None) == 4
+    assert all(len(l.hsn) == 4 for l in lines)      # 630419 -> 6304
+
+
 def test_rate_fix_reassigns_wrong_rate_lines():
     conn = connect(":memory:")
     save_rate_fix(conn, "c1", "392410", Decimal("18"), "392490")

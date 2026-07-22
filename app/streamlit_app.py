@@ -489,6 +489,7 @@ def ss():
     s.setdefault("tally_scan", None)          # last LAN scan result
     s.setdefault("tally_companies", [])       # companies reported by connected Tally
     s.setdefault("_masters_cache", None)      # {key, em} cached existing masters
+    s.setdefault("hsn_corrections", None)     # session HSN fixes (not persisted; may differ monthly)
     return s
 
 
@@ -549,6 +550,7 @@ with st.sidebar:
         state["aggregate_uploads"] = {}
         state["result"] = None
         state["agg_result"] = None
+        state["hsn_corrections"] = None
     state["_prev_company"] = state.get("active_company")
     if state.get("active_company") and state.get("_touched") != state["active_company"]:
         try:
@@ -592,7 +594,7 @@ def run_process(seed=False):
         with st.status("Processing uploaded files…", expanded=True) as status:
             state["result"] = process(
                 active, files, conn, seed_new_items=seed, period=state["period"],
-                progress=lambda m: status.write(m),
+                progress=lambda m: status.write(m), hsn_overrides=state.get("hsn_corrections"),
             )
             status.update(label="Processing complete ✓", state="complete", expanded=False)
         _flag_parse_errors(state["result"])
@@ -617,7 +619,7 @@ def run_aggregate(seed=False):
             state["agg_result"] = process_aggregated(
                 active, files, conn, period=state["period"], seed_new_items=seed,
                 aggregate_files=agg_files or None,
-                progress=lambda m: status.write(m),
+                progress=lambda m: status.write(m), hsn_overrides=state.get("hsn_corrections"),
             )
             status.update(label="Aggregation complete ✓", state="complete", expanded=False)
         _flag_parse_errors(state["agg_result"])
@@ -753,6 +755,7 @@ with tab_import:
                         state["uploads"][rt] = dict(path=tmp, name=up.name, file_id=up.file_id,
                                                     gstins=det.gstins, detected=det.report_type)
                         state["result"] = None   # inputs changed — force re-process
+                        state["hsn_corrections"] = None   # new data → re-decide HSN fixes
                 u = state["uploads"].get(rt)
                 if u:
                     ok = (u["detected"] == rt)
@@ -809,70 +812,57 @@ with tab_manage:
                 st.success("Items seeded into the master.")
                 st.rerun()
 
-        # ---- HSN digit length (4 vs 6) — analyse the raw reports ----
+        # ---- HSN check & correction — ONE compact form, applied once, session-only ----
         _hdigits = int(active.hsn_digits or "6")
         stats = hsn_length_stats(r.lines)
-        if stats:
-            with st.container(border=True):
-                st.markdown("##### HSN length")
-                st.caption("Distinct HSNs by length in these reports: "
-                           + " · ".join(f"**{n}** at {L}-digit" for L, n in sorted(stats.items()))
-                           + f"  —  currently filing at **{_hdigits}-digit**.")
-                if len(stats) > 1:
-                    st.warning("Your reports **mix 4- and 6-digit HSN**. Pick the length you "
-                               "file GST at — the reports are normalised to it.")
-                cc = st.columns([3, 1])
-                pick = cc[0].radio("File HSN at", ["6-digit", "4-digit"],
-                                   index=0 if _hdigits == 6 else 1, horizontal=True, key="hsndig")
-                target = 6 if pick.startswith("6") else 4
-                cc[0].caption("4-digit → 6-digit codes are truncated (last 2 dropped). "
-                              "6-digit → map any 4-digit codes to their 6-digit form below.")
-                if cc[1].button("Apply length", key="hsndig_apply"):
-                    save_company(conn, dc.replace(active, hsn_digits=str(target)))
-                    if target == 4:
-                        for frm, to in truncate_remaps(r.lines, 4).items():
-                            save_remap(conn, active.company_id, frm, to)
-                        st.success("Set to 4-digit — longer codes truncated.")
-                    run_process()
-                    st.rerun()
-
-        # ---- HSN issues: wrong length + one-HSN-many-rates ----
-        if r.hsn_issues:
-            st.markdown("##### HSN validation")
-            for i, iss in enumerate(r.hsn_issues):
-                with st.container(border=True):
-                    st.markdown(f"**{iss.hsn or '(blank)'}** · `{iss.kind}` — {iss.detail}")
-                    st.caption(f"channel {iss.sample_channel} · rates seen "
-                               f"{[float(x) for x in iss.rates]}%")
-                    if iss.kind == "hsn_format":
-                        cols = st.columns([2, 1])
-                        new = cols[0].text_input(f"{_hdigits}-digit HSN", key=f"hsn_{i}", max_chars=6)
-                        if cols[1].button("Convert & remember", key=f"cvt_{i}") and new.strip():
-                            save_remap(conn, active.company_id, iss.hsn, new.strip())
-                            run_process()
-                            st.rerun()
-                    elif iss.kind == "multi_rate":
-                        st.caption("An HSN can hold only one GST rate. Keep the correct rate; "
-                                   "for a wrongly-mapped rate, give the **corrected HSN** for "
-                                   "those entries (they'll be re-assigned).")
-                        rates = [float(x) for x in iss.rates]
-                        correct = st.selectbox("Correct rate for this HSN", rates, key=f"cr_{i}")
-                        for j, rate in enumerate(rates):
-                            if rate == correct:
-                                continue
-                            st.text_input(f"Corrected HSN for the {rate}% entries",
-                                          key=f"rf_{i}_{j}", max_chars=6, placeholder="e.g. 392490")
-                        if st.button("Apply fix", key=f"mrf_{i}"):
-                            save_hsn_rate(conn, active.company_id, iss.hsn, Decimal(str(correct)))
-                            for j, rate in enumerate(rates):
-                                if rate == correct:
-                                    continue
-                                nh = (st.session_state.get(f"rf_{i}_{j}") or "").strip()
-                                if nh:
-                                    save_rate_fix(conn, active.company_id, iss.hsn,
-                                                  Decimal(str(rate)), nh)
-                            run_process()
-                            st.rerun()
+        fmt_issues = [i for i in r.hsn_issues if i.kind == "hsn_format"]
+        mr_issues = [i for i in r.hsn_issues if i.kind == "multi_rate"]
+        if stats and (len(stats) > 1 or fmt_issues or mr_issues):
+            st.markdown("##### HSN check")
+            st.caption(
+                "Lengths: " + " · ".join(f"{n}×{L}-digit" for L, n in sorted(stats.items()))
+                + f"  —  **{len(fmt_issues)}** wrong-length, **{len(mr_issues)}** multi-rate. "
+                "Corrections apply to **this month only** (not remembered). One click re-processes.")
+            with st.form("hsn_fix"):
+                pick = st.radio("File HSN at", [6, 4], index=0 if _hdigits == 6 else 1,
+                                horizontal=True, format_func=lambda d: f"{d}-digit")
+                st.caption("4-digit truncates longer codes automatically; 6-digit needs short "
+                           "codes mapped up below.")
+                if fmt_issues:
+                    st.markdown("**Wrong-length HSN → correct code** (skip if choosing 4-digit)")
+                    for iss in fmt_issues:
+                        c = st.columns([1, 1, 2])
+                        c[0].markdown(f"`{iss.hsn}`")
+                        c[1].caption(f"{[float(x) for x in iss.rates]}%")
+                        c[2].text_input("correct", key=f"hf_{iss.hsn}", max_chars=6,
+                                        label_visibility="collapsed", placeholder="6-digit code")
+                if mr_issues:
+                    st.markdown("**One HSN, many rates** — change the mis-mapped rate's HSN "
+                                "(leave both to keep as two products)")
+                    for iss in mr_issues:
+                        rates = sorted(iss.rates)
+                        c = st.columns([1] + [2] * len(rates))
+                        c[0].markdown(f"`{iss.hsn}`")
+                        for k, rt in enumerate(rates):
+                            c[1 + k].text_input(f"{rt}% →", value=iss.hsn,
+                                                key=f"mr_{iss.hsn}_{rt}", max_chars=6)
+                applied = st.form_submit_button("✔ Apply corrections & continue", type="primary")
+            if applied:
+                corr = {"remaps": {}, "rate_fixes": {}}
+                for iss in fmt_issues:
+                    v = (st.session_state.get(f"hf_{iss.hsn}") or "").strip()
+                    if v:
+                        corr["remaps"][iss.hsn] = v
+                for iss in mr_issues:
+                    for rt in sorted(iss.rates):
+                        v = (st.session_state.get(f"mr_{iss.hsn}_{rt}") or "").strip()
+                        if v and v != iss.hsn:
+                            corr["rate_fixes"][(iss.hsn, str(rt.normalize()))] = v
+                if pick != _hdigits:                       # digit length is a stable policy
+                    save_company(conn, dc.replace(active, hsn_digits=str(pick)))
+                state["hsn_corrections"] = corr
+                run_process()                              # ONE re-parse, applies via overrides
+                st.rerun()
 
         # Item master editors
         with st.expander("Update Stock Name / HSN (item master)"):
@@ -1170,12 +1160,17 @@ with tab_agg:
             # ---- download ----
             st.divider()
             voucher_type_setup(active, key="vt_setup_agg")
+            _hsn_block = any(i.kind == "hsn_format" for i in ar.hsn_issues)
             block_recon = bool(state["aggregate_uploads"]) and bool(ar.recon_mismatches)
             override = st.checkbox("Override — generate despite discrepancies / item issues",
-                                   value=not (ar.blocked or block_recon), key="agg_override")
-            can = (not ar.blocked and not block_recon) or override
-            if not can:
-                st.error("Blocked by discrepancies or unresolved item/HSN issues. Tick override to force.")
+                                   value=not (ar.blocked or block_recon), key="agg_override",
+                                   disabled=_hsn_block)
+            can = (not _hsn_block) and ((not ar.blocked and not block_recon) or override)
+            if _hsn_block:
+                st.error("⛔ Fix the flagged **wrong-length HSN** codes in **Manage Data → HSN "
+                         "check** before generating.")
+            elif not can:
+                st.error("Blocked by discrepancies or unresolved item issues. Tick override to force.")
             if st.button("📤 Generate aggregated XML", type="primary",
                          disabled=not can or not ar.vouchers):
                 masters = collect_masters(ar.vouchers, active)
@@ -1203,15 +1198,21 @@ with tab_gen:
     if not r or not active:
         st.info("Process files first.")
     else:
+        _hsn_block = any(i.kind == "hsn_format" for i in r.hsn_issues)
         include_masters = st.checkbox("Include new masters (ledgers / units / stock items)", True)
         only_new = st.checkbox("Only new vouchers (skip already-exported)", True)
-        override = st.checkbox("Override — generate despite unresolved item/HSN issues", not r.blocked)
+        override = st.checkbox("Override — generate despite unresolved item issues",
+                               not r.blocked, disabled=_hsn_block)
         vouchers = r.new_vouchers if only_new else r.vouchers
         st.write(f"Will write **{len(vouchers)}** vouchers for **{active.tally_name}** "
                  f"(`{active.gstin}`), period {state['period']}.")
-        can = (not r.blocked) or override
-        if not can:
-            st.error("Blocked by unresolved item/HSN issues (see Manage Data). Tick override to force.")
+        # Wrong-length HSN is a hard gate (no override); other issues can be overridden.
+        can = (not _hsn_block) and ((not r.blocked) or override)
+        if _hsn_block:
+            st.error("⛔ Fix the flagged **wrong-length HSN** codes in **Manage Data → HSN "
+                     "check** before generating — GSTR-1 needs the correct HSN length.")
+        elif not can:
+            st.error("Blocked by unresolved item issues (see Manage Data). Tick override to force.")
         if st.button("📤 Generate XML", type="primary", disabled=not can or not vouchers):
             masters = collect_masters(vouchers, active) if include_masters else ""
             fname = f"{active.tally_name.replace(' ', '_')}_{active.gstin}_{state['period']}.xml"

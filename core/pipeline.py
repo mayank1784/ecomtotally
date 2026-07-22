@@ -20,7 +20,7 @@ from core.parsers.flipkart_cashback import parse_flipkart_cashback, flipkart_ite
 from core.master.item_master import ItemMaster, Divergence
 from core.validate.hsn import (
     validate_hsn, load_remaps, apply_remaps, load_hsn_rates, HsnIssue,
-    load_rate_fixes, apply_rate_fixes,
+    load_rate_fixes, apply_rate_fixes, truncate_remaps,
 )
 from core.transform.voucher_builder import build_vouchers, Voucher
 from core.transform.numbering import number_vouchers
@@ -126,6 +126,21 @@ def _noop(_msg: str) -> None:
     pass
 
 
+def _apply_hsn(company: Company, lines, conn, overrides: Optional[dict]) -> int:
+    """Apply HSN corrections to the parsed lines in place and return the filing
+    digit length. ``overrides`` (session-scoped, from the UI — NOT persisted):
+    {"remaps": {from:to}, "rate_fixes": {(hsn, rate_str): to}}. A 4-digit filing
+    length truncates any longer code. Returns ``digits`` for validation."""
+    ov = overrides or {}
+    digits = int(company.hsn_digits or "6")
+    apply_remaps(lines, {**load_remaps(conn, company.company_id), **(ov.get("remaps") or {})})
+    if digits == 4:
+        apply_remaps(lines, truncate_remaps(lines, 4))
+    apply_rate_fixes(lines, {**load_rate_fixes(conn, company.company_id),
+                             **(ov.get("rate_fixes") or {})})
+    return digits
+
+
 # Friendly labels for the progress callback.
 _REPORT_LABEL = {
     "amazon_b2c": "Amazon MTR B2C",
@@ -167,6 +182,7 @@ def process(
     seed_new_items: bool = False,
     period: Optional[str] = None,   # 'YYYY-MM' — for report_month date clamping
     progress=_noop,                 # optional callback(str) for UI progress
+    hsn_overrides: Optional[dict] = None,   # session HSN corrections (not persisted)
 ) -> ProcessResult:
     log("process.start", company=company.company_id, files=len(files), period=period)
     # 1. parse + filter to the company's GSTIN
@@ -174,16 +190,14 @@ def process(
     lines = _parse_all(company, files, conn, progress, parse_errors)
     cashback_hsn_unresolved = sum(1 for ln in lines if ln.is_cashback and not ln.hsn)
 
-    # 2. apply remembered HSN conversions, then validate HSN + item divergence
+    # 2. apply HSN corrections (session), then validate HSN + item divergence
     progress("Checking item master & HSN…")
-    apply_remaps(lines, load_remaps(conn, company.company_id))
-    apply_rate_fixes(lines, load_rate_fixes(conn, company.company_id))
+    digits = _apply_hsn(company, lines, conn, hsn_overrides)
     im = ItemMaster(conn, company)
     if seed_new_items:
         im.auto_seed_new_items(lines)
     divergences = im.detect(lines)
-    hsn_issues = validate_hsn(lines, load_hsn_rates(conn, company.company_id),
-                              digits=int(company.hsn_digits or "6"))
+    hsn_issues = validate_hsn(lines, load_hsn_rates(conn, company.company_id), digits=digits)
 
     # 3. build vouchers, assign stable Tally invoice numbers + back-map, reconcile
     progress(f"Building {len(lines):,} lines into vouchers…")
@@ -253,6 +267,7 @@ def process_aggregated(
     seed_new_items: bool = False,
     aggregate_files: Optional[dict[str, str]] = None,   # channel -> aggregate report path
     progress=_noop,                                     # optional callback(str) for UI progress
+    hsn_overrides: Optional[dict] = None,               # session HSN corrections (not persisted)
 ) -> AggregateResult:
     from core.transform.aggregate import build_aggregated_vouchers
     from core.validate.consolidated import reconcile_maps
@@ -264,14 +279,12 @@ def process_aggregated(
     cashback_hsn_unresolved = sum(1 for ln in lines if ln.is_cashback and not ln.hsn)
 
     progress("Checking item master & HSN…")
-    apply_remaps(lines, load_remaps(conn, company.company_id))
-    apply_rate_fixes(lines, load_rate_fixes(conn, company.company_id))
+    digits = _apply_hsn(company, lines, conn, hsn_overrides)
     im = ItemMaster(conn, company)
     if seed_new_items:
         im.auto_seed_new_items(lines)
     divergences = im.detect(lines)
-    hsn_issues = validate_hsn(lines, load_hsn_rates(conn, company.company_id),
-                              digits=int(company.hsn_digits or "6"))
+    hsn_issues = validate_hsn(lines, load_hsn_rates(conn, company.company_id), digits=digits)
 
     progress(f"Aggregating {len(lines):,} lines by state & HSN…")
     vouchers, rows = build_aggregated_vouchers(lines, company, period=period)
