@@ -6,6 +6,17 @@ Cash Back) into **Tally Prime vouchers**, per GSTIN — generate & download the
 import XML, or connect to a running Tally and import in one click. A self-hosted
 replacement for gsttool.in's "eCom to Tally".
 
+Proprietary software of MVNK Group — see [LICENSE.md](LICENSE.md). Runs locally,
+offline, on Windows and macOS; licensed per device (perpetual).
+
+## Documentation
+Full docs are in **[docs/](docs/README.md)**:
+[User Guide](docs/USER_GUIDE.md) · [Workflow](docs/WORKFLOW.md) ·
+[Architecture](docs/ARCHITECTURE.md) · [Developer Guide](docs/DEVELOPER.md) ·
+[Requirements](docs/REQUIREMENTS.md) · [Build & Packaging](docs/BUILD.md) ·
+[Security](docs/SECURITY.md) · [Licensing](docs/LICENSING.md).
+Install: [Windows](windows/README.md) · [macOS](macos/README.md).
+
 ## Stack
 Python 3.12 · pandas/openpyxl · SQLite · Streamlit. Managed with [`uv`](https://github.com/astral-sh/uv).
 
@@ -18,11 +29,15 @@ core/
   tally/       xml_writer, masters              (streaming Tally XML)
   validate/    reconcile (invariants), hsn (6-digit + one-rate-per-HSN)
   store/       db (SQLite), companies, exported (idempotency + per-month reset)
+  license/     offline signed licensing (ed25519, fingerprint, verify)
   detect.py    file-type detection by columns
   pipeline.py  orchestration
-app/           streamlit_app.py  (7-tab dashboard)
-scripts/       reconcile_june.py, diff_golden.py  (validation harnesses)
-tests/         pytest gates (skip if local report data absent)
+app/           streamlit_app.py  (step-wizard dashboard)
+scripts/       make_keypair/make_license/make_icons, reconcile_june, diff_golden
+windows/       .bat launcher, PyInstaller spec, Inno Setup installer
+macos/         .command launcher, PyInstaller .app spec, build script
+docs/          architecture, developer, build, security, workflow, requirements…
+tests/         pytest gates (106 tests; skip if local report data absent)
 ```
 
 ## Run
