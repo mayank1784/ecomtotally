@@ -437,6 +437,60 @@ def render_welcome():
                 st.rerun()
 
 
+def render_license_gate():
+    """Activation screen shown until a valid license is installed on this machine.
+
+    Fully offline: the user copies their Machine ID, sends it to MVNK Group, and
+    drops the ``.lic`` file back in. No account, no internet, perpetual."""
+    from core.license import (machine_fingerprint, install_license,
+                              load_installed_license)
+    st.markdown("""
+    <div style="display:flex;align-items:center;gap:14px;margin:6px 0 2px">
+      <svg width="42" height="42" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+        <rect x="9" y="9" width="24" height="24" rx="5" fill="#006EA6"/>
+        <rect x="31" y="31" width="24" height="24" rx="5" fill="#F2A900"/>
+        <path d="M27 27 L37 37" stroke="#3591C4" stroke-width="5" stroke-linecap="round"/>
+      </svg>
+      <div style="font-size:40px;font-weight:500;letter-spacing:-.02em;line-height:1">
+        <span style="color:#7A8894;font-weight:400">ecom</span><span style="color:#006EA6">Setu</span>
+      </div>
+    </div>
+    """, unsafe_allow_html=True)
+    st.caption("**Activate your copy**  ·  by MVNK Group · Works with Tally Prime")
+
+    fp = machine_fingerprint()
+    existing = load_installed_license(fingerprint=fp)
+    if existing.license is not None and not existing.ok:
+        # A license is installed but doesn't cover this machine (e.g. moved device).
+        st.warning(existing.reason)
+
+    a, b = st.columns(2)
+    with a:
+        with st.container(border=True):
+            st.markdown("#### 1 · Your Machine ID")
+            st.caption("Send this to **MVNK Group** to get your license. It's a one-time, "
+                       "perpetual key tied to your device(s).")
+            st.code(fp, language=None)
+            st.caption("Buying a **floating** license? Collect this ID from each computer "
+                       "and send them together — up to the number of seats you purchased.")
+    with b:
+        with st.container(border=True):
+            st.markdown("#### 2 · Install your license")
+            st.caption("Received an `ecomsetu.lic` file? Upload it here to activate.")
+            up = st.file_uploader("License file (.lic)", type=["lic"], key="lic_up")
+            if up is not None:
+                status = install_license(up.getvalue())
+                if status.ok:
+                    lic = status.license
+                    st.success(f"✅ Activated — {lic.customer} · "
+                               f"{lic.edition} · seat {status.seats_used}/{status.seats_total}. "
+                               "Loading…")
+                    st.rerun()
+                else:
+                    st.error(status.reason)
+    st.caption("Need help or an additional seat? Contact MVNK Group with your Machine ID above.")
+
+
 def show_table(rows, **_kw):
     """Render tabular data WITHOUT pyarrow.
 
@@ -500,6 +554,12 @@ def ss():
 
 conn = get_conn()
 state = ss()
+
+# ---- license gate: must be activated on this machine (offline, perpetual) ------
+from core.license import is_licensed
+if not is_licensed():
+    render_license_gate()
+    st.stop()
 
 # ---- entry gate: connect to Tally, or work offline ----------------------------
 if state["mode"] is None:
@@ -581,6 +641,12 @@ with st.sidebar:
     state["period"] = f"{yy}-{mm[:2]}"
     st.divider()
     st.caption(f"DB: `{default_db_path()}`")
+    from core.license import load_installed_license as _lic_status
+    _ls = _lic_status()
+    if _ls.ok and _ls.license:
+        _seat = ("floating" if _ls.license.edition == "floating" else "machine")
+        st.caption(f"🔐 Licensed to **{_ls.license.customer}** · {_seat} · "
+                   f"seat {_ls.seats_used}/{_ls.seats_total}")
     st.markdown('<div class="mvnk-foot"><b>ecomSetu</b> · a MVNK Group product<br>'
                 'Works with Tally Prime · v1.0</div>', unsafe_allow_html=True)
 

@@ -24,6 +24,10 @@ tests/fixtures/*.xlsx
 tests/fixtures/*.csv
 tests/fixtures/*.xml
 
+# --- License signing keys: the PRIVATE vendor key must NEVER be committed ---
+secrets/
+*.lic
+
 # --- Claude Code local settings (keep launch.json, ignore machine-local ones) ---
 .claude/settings.local.json
 .streamlit/secrets.toml
