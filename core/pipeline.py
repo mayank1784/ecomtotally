@@ -172,7 +172,43 @@ def _parse_all(company: Company, files: dict[str, str], conn: sqlite3.Connection
             if errors is not None:
                 errors.append((report_type, f"{type(e).__name__}: {e}"))
             progress(f"⚠ {label} could not be parsed — skipped (see Logs)")
+    _backfill_meesho_hsn(lines)
     return lines
+
+
+def _backfill_meesho_hsn(lines) -> int:
+    """Meesho returns sometimes omit the HSN; fill it from the original sale of the
+    same sub-order (they're the same product), so a blank HSN doesn't create a
+    junk 'Meesho_Product__<rate>' item. Returns rows filled."""
+    by_full: dict = {}
+    by_base: dict = {}
+    for ln in lines:
+        if ln.channel == "meesho" and ln.hsn:
+            if ln.order_id:
+                by_full.setdefault(ln.order_id, ln.hsn)
+            if ln.source_voucher_no:
+                by_base.setdefault(ln.source_voucher_no, ln.hsn)
+    n = 0
+    for ln in lines:
+        if ln.channel == "meesho" and not ln.hsn:
+            h = by_full.get(ln.order_id) or by_base.get(ln.source_voucher_no)
+            if h:
+                ln.hsn = h
+                n += 1
+    # safety net: any still-blank Meesho line (orphan return) borrows the most
+    # common HSN for its rate, so it never becomes a junk blank-HSN item.
+    from collections import Counter
+    by_rate: dict = {}
+    for ln in lines:
+        if ln.channel == "meesho" and ln.hsn:
+            by_rate.setdefault(ln.gst_rate, Counter())[ln.hsn] += 1
+    for ln in lines:
+        if ln.channel == "meesho" and not ln.hsn and ln.gst_rate in by_rate:
+            ln.hsn = by_rate[ln.gst_rate].most_common(1)[0][0]
+            n += 1
+    if n:
+        log("meesho.hsn_backfill", filled=n)
+    return n
 
 
 def process(

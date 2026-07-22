@@ -71,6 +71,24 @@ def test_apply_hsn_4digit_truncates():
     assert all(len(l.hsn) == 4 for l in lines)      # 630419 -> 6304
 
 
+def test_meesho_hsn_backfill_fills_blank_returns():
+    """Blank-HSN Meesho returns get the HSN from their sale (same sub-order); an
+    orphan falls back to the most common HSN for its rate — never a blank item."""
+    from core.pipeline import _backfill_meesho_hsn
+
+    def L(hsn, oid, base, rate):
+        return SimpleNamespace(channel="meesho", hsn=hsn, order_id=oid,
+                               source_voucher_no=base, gst_rate=Decimal(rate))
+    lines = [
+        L("630419", "111_1", "111", "18"),   # sale with HSN
+        L("", "111_1", "111", "18"),         # its return, blank -> filled from the sale
+        L("", "999_1", "999", "18"),         # orphan return -> rate fallback (630419)
+    ]
+    n = _backfill_meesho_hsn(lines)
+    assert lines[1].hsn == "630419" and lines[2].hsn == "630419"
+    assert n == 2 and not any(l.channel == "meesho" and not l.hsn for l in lines)
+
+
 def test_rate_fix_reassigns_wrong_rate_lines():
     conn = connect(":memory:")
     save_rate_fix(conn, "c1", "392410", Decimal("18"), "392490")

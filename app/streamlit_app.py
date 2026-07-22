@@ -490,6 +490,7 @@ def ss():
     s.setdefault("tally_companies", [])       # companies reported by connected Tally
     s.setdefault("_masters_cache", None)      # {key, em} cached existing masters
     s.setdefault("hsn_corrections", None)     # session HSN fixes (not persisted; may differ monthly)
+    s.setdefault("hsn_accepted_multirate", set())   # multi-rate HSNs the user chose to keep
     return s
 
 
@@ -551,6 +552,7 @@ with st.sidebar:
         state["result"] = None
         state["agg_result"] = None
         state["hsn_corrections"] = None
+        state["hsn_accepted_multirate"] = set()
     state["_prev_company"] = state.get("active_company")
     if state.get("active_company") and state.get("_touched") != state["active_company"]:
         try:
@@ -756,6 +758,7 @@ with tab_import:
                                                     gstins=det.gstins, detected=det.report_type)
                         state["result"] = None   # inputs changed — force re-process
                         state["hsn_corrections"] = None   # new data → re-decide HSN fixes
+                        state["hsn_accepted_multirate"] = set()
                 u = state["uploads"].get(rt)
                 if u:
                     ok = (u["detected"] == rt)
@@ -794,9 +797,14 @@ with tab_manage:
             "Debit Note": float(row["DebitNote"]), "Credit Note": float(row["CreditNote"]),
         } for row in r.manage_invoices_table()], use_container_width=True, hide_index=True)
 
+        accepted = state.get("hsn_accepted_multirate") or set()
+        fmt_issues = [i for i in r.hsn_issues if i.kind == "hsn_format"]
+        mr_all = [i for i in r.hsn_issues if i.kind == "multi_rate"]
+        mr_open = [i for i in mr_all if i.hsn not in accepted]   # still needing a decision
+
         c1, c2, c3 = st.columns(3)
         c1.metric("New items", len(r.divergences))
-        c2.metric("HSN issues", len(r.hsn_issues))
+        c2.metric("HSN to review", len(fmt_issues) + len(mr_open))
         c3.metric("Already exported (dupes)", r.dup_exported)
 
         # New items
@@ -812,17 +820,15 @@ with tab_manage:
                 st.success("Items seeded into the master.")
                 st.rerun()
 
-        # ---- HSN check & correction — ONE compact form, applied once, session-only ----
+        # ---- HSN check — ONE compact form; only shows what still needs a decision ----
         _hdigits = int(active.hsn_digits or "6")
         stats = hsn_length_stats(r.lines)
-        fmt_issues = [i for i in r.hsn_issues if i.kind == "hsn_format"]
-        mr_issues = [i for i in r.hsn_issues if i.kind == "multi_rate"]
-        if stats and (len(stats) > 1 or fmt_issues or mr_issues):
+        need_review = fmt_issues or mr_open or len(stats) > 1
+        if need_review:
             st.markdown("##### HSN check")
-            st.caption(
-                "Lengths: " + " · ".join(f"{n}×{L}-digit" for L, n in sorted(stats.items()))
-                + f"  —  **{len(fmt_issues)}** wrong-length, **{len(mr_issues)}** multi-rate. "
-                "Corrections apply to **this month only** (not remembered). One click re-processes.")
+            st.caption("Lengths: " + " · ".join(f"{n}×{L}-digit" for L, n in sorted(stats.items()))
+                       + f"  —  **{len(fmt_issues)}** wrong-length, **{len(mr_open)}** multi-rate to "
+                       "review. Applies to **this month only**; one click re-processes.")
             with st.form("hsn_fix"):
                 pick = st.radio("File HSN at", [6, 4], index=0 if _hdigits == 6 else 1,
                                 horizontal=True, format_func=lambda d: f"{d}-digit")
@@ -836,10 +842,10 @@ with tab_manage:
                         c[1].caption(f"{[float(x) for x in iss.rates]}%")
                         c[2].text_input("correct", key=f"hf_{iss.hsn}", max_chars=6,
                                         label_visibility="collapsed", placeholder="6-digit code")
-                if mr_issues:
-                    st.markdown("**One HSN, many rates** — change the mis-mapped rate's HSN "
-                                "(leave both to keep as two products)")
-                    for iss in mr_issues:
+                if mr_open:
+                    st.markdown("**One HSN, many rates** — re-map a mis-mapped rate's HSN, or "
+                                "**leave both to keep** (accepted; stops showing)")
+                    for iss in mr_open:
                         rates = sorted(iss.rates)
                         c = st.columns([1] + [2] * len(rates))
                         c[0].markdown(f"`{iss.hsn}`")
@@ -853,16 +859,23 @@ with tab_manage:
                     v = (st.session_state.get(f"hf_{iss.hsn}") or "").strip()
                     if v:
                         corr["remaps"][iss.hsn] = v
-                for iss in mr_issues:
+                for iss in mr_open:
+                    changed = False
                     for rt in sorted(iss.rates):
                         v = (st.session_state.get(f"mr_{iss.hsn}_{rt}") or "").strip()
                         if v and v != iss.hsn:
                             corr["rate_fixes"][(iss.hsn, str(rt.normalize()))] = v
+                            changed = True
+                    if not changed:                        # left as-is → accept, stop nagging
+                        accepted.add(iss.hsn)
                 if pick != _hdigits:                       # digit length is a stable policy
                     save_company(conn, dc.replace(active, hsn_digits=str(pick)))
+                state["hsn_accepted_multirate"] = accepted
                 state["hsn_corrections"] = corr
                 run_process()                              # ONE re-parse, applies via overrides
                 st.rerun()
+        elif mr_all:
+            st.caption(f"✅ HSN OK — {len(mr_all)} HSN(s) legitimately carry two rates (kept).")
 
         # Item master editors
         with st.expander("Update Stock Name / HSN (item master)"):
