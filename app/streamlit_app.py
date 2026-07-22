@@ -1279,21 +1279,71 @@ with tab_conn:
 with tab_hist:
     st.subheader("Export history & audit")
 
-    # ---- Application logs (every step: parse / build / import) ----
-    from core.log import tail as _log_tail, log_path as _log_path
-    with st.expander("🧾 Logs — every step, for flagging errors", expanded=False):
+    # ---- Application logs (this session; dated folders, auto-pruned) ----
+    from core.log import tail as _log_tail, log_path as _log_path, recent_sessions
+    with st.expander("🧾 Logs — every step (this session)", expanded=False):
         lines = _log_tail(400)
-        st.caption(f"Newest 400 lines · file: `{_log_path()}`")
+        st.caption(f"Session log: `{_log_path()}`  ·  older sessions auto-pruned "
+                   "(7 days / 20 MB).")
         if lines:
-            errs = [ln for ln in lines if " ERROR " in ln]
+            errs = [ln for ln in lines if "| ERROR" in ln]
             if errs:
-                st.error(f"{len(errs)} error line(s) in the recent log:")
-                st.code("\n".join(errs[-20:]), language="text")
-            st.code("\n".join(lines[-200:]), language="text")
-            st.download_button("⬇ Download full log", "\n".join(lines).encode(),
-                               file_name="ecomsetu.log", mime="text/plain")
+                st.error(f"{len(errs)} error line(s) this session:")
+                st.code("\n".join(errs[-20:]), language="log")
+            st.code("\n".join(lines[-200:]), language="log")
+            st.download_button("⬇ Download this session's log", "\n".join(lines).encode(),
+                               file_name=_log_path().name, mime="text/plain")
         else:
             st.caption("No logs yet.")
+        sessions = recent_sessions(15)
+        if len(sessions) > 1:
+            st.caption("Recent sessions:")
+            for f in sessions:
+                sc = st.columns([4, 1])
+                sc[0].markdown(f"`{f.parent.name}/{f.name}` · {f.stat().st_size:,} B")
+                sc[1].download_button("⬇", f.read_bytes(), file_name=f.name,
+                                      mime="text/plain", key=f"log_{f}")
+
+    # ---- Clear cached data (item master, HSN mappings, export log, memory) ----
+    with st.expander("🧹 Clear cached data / memory"):
+        st.caption("The item master (stock items + their HSN & rate), remembered "
+                   "HSN conversions and the export log persist in the database between "
+                   "months. Clear them here for a clean slate.")
+        # in-memory session cache
+        if st.button("Clear in-memory cache (uploads, results, fetched masters)"):
+            for k in ("uploads", "aggregate_uploads", "result", "agg_result",
+                      "_masters_cache", "hsn_corrections", "tally_scan"):
+                state[k] = {} if k in ("uploads", "aggregate_uploads") else None
+            st.success("Session cache cleared.")
+            st.rerun()
+        if active:
+            from core.store.reset import data_summary, clear_company_data, reset_all
+            summ = data_summary(conn, active.company_id)
+            st.markdown(f"**{active.tally_name}** stored rows: "
+                        + " · ".join(f"{t.split('_')[0]} {n}" for t, n in summ.items() if n))
+            cc = st.columns(2)
+            lrn = cc[0].checkbox("Item master + HSN mappings", value=True, key="clr_learned")
+            exp = cc[1].checkbox("Export log + voucher numbers", value=False, key="clr_export")
+            cf = st.checkbox(f"Yes, delete the ticked data for {active.tally_name}", key="clr_cf")
+            if st.button("🗑 Clear this company's data", disabled=not (cf and (lrn or exp))):
+                from core.log import log as _log
+                n = clear_company_data(conn, active.company_id, learned=lrn, exports=exp)
+                _log("data.clear_company", company=active.company_id, rows=n, learned=lrn, exports=exp)
+                state["result"] = None
+                state["agg_result"] = None
+                st.success(f"Cleared {n:,} rows for {active.tally_name}.")
+                st.rerun()
+        st.divider()
+        cfa = st.checkbox("Yes, reset ALL learned + export data (every company)", key="clr_all_cf")
+        if st.button("🗑 Reset ALL data (keep company configs)", disabled=not cfa):
+            from core.store.reset import reset_all
+            from core.log import log as _log
+            n = reset_all(conn, keep_companies=True)
+            _log("data.reset_all", rows=n)
+            for k in ("result", "agg_result", "_masters_cache", "hsn_corrections"):
+                state[k] = None
+            st.success(f"Reset complete — {n:,} rows removed. Company configs kept.")
+            st.rerun()
 
     # ---- Clear a month's eCom vouchers IN TALLY (connected; for tool-switch) ----
     if CONNECTED and active:
