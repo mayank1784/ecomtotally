@@ -6,7 +6,12 @@
 # the package. onedir (COLLECT) is used, not onefile — far more reliable/faster
 # for Streamlit.
 
+import os
 from PyInstaller.utils.hooks import collect_all, copy_metadata
+
+# Paths in a .spec resolve relative to the spec's own folder, so anchor
+# everything to the repo root (this spec lives in windows/).
+ROOT = os.path.abspath(os.path.join(SPECPATH, os.pardir))
 
 datas, binaries, hiddenimports = [], [], []
 for pkg in ("streamlit", "pandas", "openpyxl", "lxml", "numpy", "pyarrow",
@@ -30,11 +35,14 @@ for pkg in ("streamlit", "pandas", "numpy", "pyarrow", "altair"):
 # plus the downloadable aggregate-report sample templates the app serves.
 # NB: `secrets/` (the private signing key) is deliberately NOT shipped — the app
 # only needs the embedded PUBLIC key to verify licenses.
-datas += [("app", "app"), ("core", "core"), (".streamlit", ".streamlit"),
-          ("samples", "samples"), ("assets", "assets")]
+datas += [(os.path.join(ROOT, "app"), "app"),
+          (os.path.join(ROOT, "core"), "core"),
+          (os.path.join(ROOT, ".streamlit"), ".streamlit"),
+          (os.path.join(ROOT, "samples"), "samples"),
+          (os.path.join(ROOT, "assets"), "assets")]
 
 a = Analysis(
-    ["run_app.py"],
+    [os.path.join(ROOT, "run_app.py")],
     pathex=[],
     binaries=binaries,
     datas=datas,
@@ -50,6 +58,6 @@ exe = EXE(
     exclude_binaries=True,
     name="ecomSetu",
     console=True,          # shows the server log; also keeps the process alive
-    icon="assets/icons/ecomsetu.ico",
+    icon=os.path.join(ROOT, "assets/icons/ecomsetu.ico"),
 )
 coll = COLLECT(exe, a.binaries, a.datas, name="ecomSetu")
