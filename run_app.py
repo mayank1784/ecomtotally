@@ -9,6 +9,8 @@ Windows .bat launcher and the PyInstaller build. Run directly with:
 from __future__ import annotations
 
 import os
+import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -24,6 +26,49 @@ def _base_dir() -> str:
     return os.path.dirname(os.path.abspath(__file__))
 
 
+def _chromium_app_window(url: str) -> bool:
+    """Open `url` in a Chromium browser's *app mode* — a clean, chromeless window
+    with its own taskbar/Dock icon, so ecomSetu looks like a native app (a
+    PWA-style window) rather than a browser tab. Returns True on success.
+
+    Users can also disable this with ECOMSETU_NO_APP_WINDOW=1 (plain tab)."""
+    if os.environ.get("ECOMSETU_NO_APP_WINDOW") == "1":
+        return False
+    flag = f"--app={url}"
+    profile = f"--user-data-dir={os.path.join(os.path.expanduser('~'), '.ecomsetu', 'browser')}"
+    try:
+        if sys.platform == "darwin":
+            for app in ("Google Chrome", "Microsoft Edge", "Brave Browser", "Chromium"):
+                if os.path.isdir(f"/Applications/{app}.app"):
+                    subprocess.Popen(["open", "-na", app, "--args", flag, profile])
+                    return True
+        elif os.name == "nt":
+            import winreg  # noqa: PLC0415
+            paths = []
+            for exe in ("chrome.exe", "msedge.exe"):
+                try:
+                    k = winreg.OpenKey(
+                        winreg.HKEY_LOCAL_MACHINE,
+                        rf"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{exe}")
+                    paths.append(winreg.QueryValue(k, None))
+                except OSError:
+                    continue
+            for p in paths:
+                if p and os.path.exists(p):
+                    subprocess.Popen([p, flag, profile])
+                    return True
+        else:  # Linux
+            for exe in ("google-chrome", "chromium", "chromium-browser",
+                        "microsoft-edge", "brave-browser"):
+                found = shutil.which(exe)
+                if found:
+                    subprocess.Popen([found, flag, profile])
+                    return True
+    except Exception:  # noqa: BLE001 — any failure just falls back to a tab
+        return False
+    return False
+
+
 def _open_browser_when_ready() -> None:
     url = f"http://localhost:{PORT}"
     import urllib.request
@@ -34,7 +79,8 @@ def _open_browser_when_ready() -> None:
             break
         except Exception:
             continue
-    webbrowser.open(url)
+    if not _chromium_app_window(url):   # native-feeling window if we can…
+        webbrowser.open(url)            # …otherwise a normal browser tab.
 
 
 def main() -> None:

@@ -28,6 +28,8 @@ for pkg in ("streamlit", "pandas", "numpy", "pyarrow", "altair"):
 
 # Ship our own source tree so the Streamlit server can load it and import `core`,
 # plus the downloadable aggregate-report sample templates the app serves.
+# NB: `secrets/` (the private signing key) is deliberately NOT shipped — the app
+# only needs the embedded PUBLIC key to verify licenses.
 datas += [("app", "app"), ("core", "core"), (".streamlit", ".streamlit"),
           ("samples", "samples"), ("assets", "assets")]
 
@@ -48,6 +50,6 @@ exe = EXE(
     exclude_binaries=True,
     name="ecomSetu",
     console=True,          # shows the server log; also keeps the process alive
-    icon=None,
+    icon="assets/icons/ecomsetu.ico",
 )
 coll = COLLECT(exe, a.binaries, a.datas, name="ecomSetu")
