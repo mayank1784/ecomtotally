@@ -16,6 +16,60 @@ def _ln(hsn, rate, ch="meesho"):
     return SimpleNamespace(hsn=hsn, gst_rate=Decimal(rate), channel=ch)
 
 
+def _run_manage_hsn_loop(accumulate: bool, max_rounds: int = 10):
+    """Replay the Manage-step HSN loop: fix wrong lengths, accept multi-rate. Returns
+    the per-round wrong-length count so regressions are visible. `accumulate=False`
+    reproduces the old bug (corrections overwritten → 4-digit codes come back)."""
+    from core.pipeline import _apply_hsn
+    from core.store.companies import seed_defaults, get_company
+    conn = connect(":memory:"); seed_defaults(conn)
+    c = get_company(conn, "jain_delhi")   # files HSN at 6 digits
+
+    def fresh_lines():
+        # 4016 & 6304 are 4-digit (wrong length) AND carry two rates; 392410 is a
+        # legitimately multi-rate 6-digit code — mirrors the user's June data.
+        return [_ln("4016", "5"), _ln("4016", "18"), _ln("6304", "5"),
+                _ln("6304", "18"), _ln("392410", "5"), _ln("392410", "18")]
+
+    accepted: set = set()
+    corr = {"remaps": {}, "rate_fixes": {}}
+    fmt_per_round: list[int] = []
+    for _ in range(max_rounds):
+        lines = fresh_lines()
+        digits = _apply_hsn(c, lines, conn, corr)
+        issues = validate_hsn(lines, digits=digits)
+        fmt = [i for i in issues if i.kind == "hsn_format"]
+        mr_open = [i for i in issues if i.kind == "multi_rate" and i.hsn not in accepted]
+        fmt_per_round.append(len(fmt))
+        if not fmt and not mr_open:
+            return True, fmt_per_round
+        nxt = corr if accumulate else {"remaps": {}, "rate_fixes": {}}
+        nxt.setdefault("remaps", {}); nxt.setdefault("rate_fixes", {})
+        for i in fmt:
+            nxt["remaps"][i.hsn] = (i.hsn + "0000")[:6]   # map short code up to 6 digits
+        for i in mr_open:
+            accepted.add(i.hsn)                            # "leave both to keep"
+        corr = nxt
+    return False, fmt_per_round
+
+
+def test_hsn_correction_accumulates_and_lengths_dont_regress():
+    """The Manage HSN loop must converge and never re-ask a length already fixed."""
+    ok, per_round = _run_manage_hsn_loop(accumulate=True)
+    assert ok, f"should converge; wrong-length per round = {per_round}"
+    # once the first round drives wrong-length to 0, it must stay 0 (no regression).
+    first_zero = per_round.index(0)
+    assert all(n == 0 for n in per_round[first_zero:]), per_round
+
+
+def test_old_overwrite_logic_would_regress():
+    """Guards the fix: the overwrite approach re-introduces fixed 4-digit codes."""
+    _ok, per_round = _run_manage_hsn_loop(accumulate=False)
+    # a wrong-length count returns to non-zero AFTER having reached zero → the loop.
+    first_zero = per_round.index(0)
+    assert any(n > 0 for n in per_round[first_zero:]), per_round
+
+
 def test_is_valid_hsn_respects_length():
     assert is_valid_hsn("630419", 6) and not is_valid_hsn("6304", 6)
     assert is_valid_hsn("6304", 4) and not is_valid_hsn("630419", 4)

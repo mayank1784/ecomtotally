@@ -991,7 +991,13 @@ if step == "manage":
                                                 key=f"mr_{iss.hsn}_{rt}", max_chars=6)
                 applied = st.form_submit_button("✔ Apply corrections & continue", type="primary")
             if applied:
-                corr = {"remaps": {}, "rate_fixes": {}}
+                # Accumulate across rounds — fixing wrong lengths creates new 6-digit
+                # codes that may themselves be multi-rate, so this form is answered over
+                # a few clicks. Rebuilding `corr` fresh each time would drop the earlier
+                # length fixes and loop forever, so we MERGE onto the existing overrides.
+                corr = state.get("hsn_corrections") or {}
+                corr.setdefault("remaps", {})
+                corr.setdefault("rate_fixes", {})
                 for iss in fmt_issues:
                     v = (st.session_state.get(f"hf_{iss.hsn}") or "").strip()
                     if v:
